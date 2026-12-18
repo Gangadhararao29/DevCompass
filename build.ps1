@@ -1,5 +1,6 @@
 [CmdletBinding()]
 param(
+    [string]$Version = '1.0.0',
     [switch]$SkipTests,
     [switch]$SkipPublish,
     [switch]$CleanUiInstall
@@ -11,6 +12,26 @@ $uiDir = Join-Path $root 'src\DevCompass.App\ui'
 $appProj = Join-Path $root 'src\DevCompass.App\DevCompass.App.csproj'
 $sln = Join-Path $root 'DevCompass.sln'
 $publishDir = Join-Path $root 'artifacts\publish\win-x64'
+
+$normalizedVersion = $Version.Trim().TrimStart('v')
+if ($normalizedVersion -match '^(\d{4})-(\d{1,2})$') {
+    $assemblyVersion = "$($Matches[1]).$([int]$Matches[2]).0"
+    $informationalVersion = $normalizedVersion
+    $packageTag = $normalizedVersion
+}
+elseif ($normalizedVersion -match '^(\d+\.\d+\.\d+)(?:[-+].*)?$') {
+    $assemblyVersion = $Matches[1]
+    $informationalVersion = $normalizedVersion
+    $packageTag = "v$normalizedVersion"
+}
+else {
+    throw "Unsupported version format '$Version'. Expected 'YYYY-MM' or 'X.Y.Z'."
+}
+
+$msbuildVersionArgs = @(
+    "-p:Version=$assemblyVersion",
+    "-p:InformationalVersion=$informationalVersion"
+)
 
 Write-Host '==> Building Vue 3 UI...' -ForegroundColor Cyan
 Push-Location $uiDir
@@ -32,8 +53,8 @@ finally {
     Pop-Location
 }
 
-Write-Host '==> Building .NET solution...' -ForegroundColor Cyan
-dotnet build $sln -c Release
+Write-Host "==> Building .NET solution (version $informationalVersion)..." -ForegroundColor Cyan
+dotnet build $sln -c Release @msbuildVersionArgs
 if ($LASTEXITCODE -ne 0) { throw "dotnet build failed with exit code $LASTEXITCODE" }
 
 if (-not $SkipTests) {
@@ -48,7 +69,7 @@ if (-not $SkipPublish) {
         Remove-Item $publishDir -Recurse -Force
     }
 
-    dotnet publish $appProj -c Release -p:PublishProfile=win-x64 -p:PublishDir=$publishDir
+    dotnet publish $appProj -c Release -p:PublishProfile=win-x64 -p:PublishDir=$publishDir @msbuildVersionArgs
     if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
 
     $exePath = Join-Path $publishDir 'DevCompass.exe'
@@ -59,7 +80,7 @@ if (-not $SkipPublish) {
     $sizeMb = [math]::Round((Get-Item $exePath).Length / 1MB, 2)
     Write-Host "Published: $exePath ($sizeMb MB)" -ForegroundColor Green
 
-    $zipPath = Join-Path $root 'artifacts\DevCompass-v1.0.0-win-x64.zip'
+    $zipPath = Join-Path $root "artifacts\DevCompass-$packageTag-win-x64.zip"
     if (Test-Path $zipPath) {
         Remove-Item $zipPath -Force
     }

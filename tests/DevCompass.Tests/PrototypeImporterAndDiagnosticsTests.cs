@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Reflection;
 using System.Text.Json;
 using DevCompass.App.Features.Storage;
 using DevCompass.App.Host;
@@ -176,7 +177,12 @@ public sealed class PrototypeImporterAndDiagnosticsTests : IAsyncLifetime
         Assert.DoesNotContain(_token, body, StringComparison.Ordinal);
 
         using var doc = JsonDocument.Parse(body);
-        Assert.Equal("1.0.0", doc.RootElement.GetProperty("appVersion").GetString());
+        var expectedVersion = typeof(AppHostBuilder).Assembly
+            .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
+            ?? typeof(AppHostBuilder).Assembly.GetName().Version?.ToString()
+            ?? "1.0.0";
+        Assert.False(string.IsNullOrWhiteSpace(expectedVersion));
+        Assert.Equal(expectedVersion, doc.RootElement.GetProperty("appVersion").GetString());
         Assert.Equal("M4", doc.RootElement.GetProperty("milestone").GetString());
         Assert.Equal(_tempDir, doc.RootElement.GetProperty("dataDirectory").GetString());
         Assert.True(doc.RootElement.GetProperty("tools").GetArrayLength() >= 6);
