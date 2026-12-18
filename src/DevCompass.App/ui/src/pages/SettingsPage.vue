@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue';
-import { Download, FolderOpen, RefreshCw, RotateCcw, Upload } from '@lucide/vue';
+import { Copy, Download, FolderOpen, RefreshCw, RotateCcw, Upload } from '@lucide/vue';
 import ConfirmDialog from '../components/ConfirmDialog.vue';
 import * as actionsApi from '../api/actionsApi';
 import * as configApi from '../api/configApi';
 import { formatError, useCompassStore } from '../stores/compassStore';
 import { useSystemStore } from '../stores/systemStore';
 import type { ToolInfo } from '../types/actions';
-import type { ImportPreviewResult } from '../types/config';
+import type { DiagnosticsSnapshot, ImportPreviewResult } from '../types/config';
 
 const store = useCompassStore();
 const systemStore = useSystemStore();
@@ -17,18 +17,39 @@ const toolsLoading = ref(false);
 const toolDraftOverrides = ref<Record<string, string>>({});
 
 const rawImportJson = ref('');
+const importMerge = ref(false);
 const importPreview = ref<ImportPreviewResult | null>(null);
 const importError = ref<string | null>(null);
 const importBusy = ref(false);
 const restoreTarget = ref<string | null>(null);
 const restoreDialogOpen = ref(false);
+const diagnostics = ref<DiagnosticsSnapshot | null>(null);
 
 onMounted(() => {
   if (!systemStore.health && !systemStore.loading) {
     void systemStore.loadHealth();
   }
   void loadTools();
+  void loadDiagnostics();
 });
+
+async function loadDiagnostics(): Promise<void> {
+  try {
+    diagnostics.value = await configApi.getDiagnostics();
+  } catch {
+    // Non-fatal if diagnostics cannot load immediately.
+  }
+}
+
+async function copyDiagnostics(): Promise<void> {
+  if (!diagnostics.value) return;
+  try {
+    await navigator.clipboard.writeText(JSON.stringify(diagnostics.value, null, 2));
+    store.announce('Diagnostics JSON copied to clipboard.');
+  } catch {
+    store.announce('Could not copy diagnostics.');
+  }
+}
 
 async function loadTools(): Promise<void> {
   toolsLoading.value = true;
@@ -94,7 +115,7 @@ async function runPreview(): Promise<void> {
 
   importBusy.value = true;
   try {
-    importPreview.value = await configApi.previewImport(rawImportJson.value);
+    importPreview.value = await configApi.previewImport(rawImportJson.value, importMerge.value);
   } catch (err) {
     importError.value = formatError(err, 'Could not preview import JSON.');
   } finally {
@@ -106,10 +127,11 @@ async function applyImportNow(): Promise<void> {
   importError.value = null;
   importBusy.value = true;
   try {
-    const updated = await configApi.applyImport(rawImportJson.value, store.config.revision);
+    const updated = await configApi.applyImport(rawImportJson.value, store.config.revision, importMerge.value);
     await store.refreshAfterImport(updated);
     importPreview.value = null;
     rawImportJson.value = '';
+    await loadDiagnostics();
   } catch (err) {
     importError.value = formatError(err, 'Could not apply import.');
   } finally {
@@ -272,17 +294,43 @@ async function browseOverride(repoId: string, currentPath: string): Promise<void
 
         <div class="card">
           <div class="card-body">
-            <h2 class="h5 mb-3">Diagnostics</h2>
-            <dl v-if="systemStore.health" class="row small mb-0">
+            <div class="d-flex justify-content-between align-items-center mb-3">
+              <h2 class="h5 mb-0">Diagnostics</h2>
+              <div class="d-flex gap-2">
+                <button type="button" class="btn btn-outline-secondary btn-sm" @click="loadDiagnostics()">
+                  Refresh
+                </button>
+                <button
+                  v-if="diagnostics"
+                  type="button"
+                  class="btn btn-outline-primary btn-sm d-inline-flex align-items-center gap-1"
+                  @click="copyDiagnostics()"
+                >
+                  <Copy :size="14" aria-hidden="true" />
+                  <span>Copy JSON</span>
+                </button>
+              </div>
+            </div>
+            <dl v-if="diagnostics" class="row small mb-2">
               <dt class="col-sm-4 text-body-secondary">Version</dt>
-              <dd class="col-sm-8">{{ systemStore.health.version }} ({{ systemStore.health.milestone }})</dd>
+              <dd class="col-sm-8">{{ diagnostics.appVersion }} ({{ diagnostics.milestone }})</dd>
+              <dt class="col-sm-4 text-body-secondary">Runtime / OS</dt>
+              <dd class="col-sm-8">{{ diagnostics.runtimeDescription }} • {{ diagnostics.osDescription }}</dd>
               <dt class="col-sm-4 text-body-secondary">Loopback Port</dt>
-              <dd class="col-sm-8"><code>127.0.0.1:{{ systemStore.health.port ?? 'N/A' }}</code></dd>
+              <dd class="col-sm-8"><code>127.0.0.1:{{ diagnostics.port ?? 'N/A' }}</code></dd>
               <dt class="col-sm-4 text-body-secondary">Data Folder</dt>
-              <dd class="col-sm-8 text-break"><code>{{ systemStore.health.dataDirectory }}</code></dd>
-              <dt class="col-sm-4 text-body-secondary">Config Revision</dt>
-              <dd class="col-sm-8">{{ store.config.revision }}</dd>
+              <dd class="col-sm-8 text-break"><code>{{ diagnostics.dataDirectory }}</code></dd>
+              <dt class="col-sm-4 text-body-secondary">Logs Folder</dt>
+              <dd class="col-sm-8 text-break"><code>{{ diagnostics.logsDirectory }}</code></dd>
+              <dt class="col-sm-4 text-body-secondary">Config / Backups</dt>
+              <dd class="col-sm-8">
+                Revision {{ diagnostics.configRevision ?? 'N/A' }} • {{ diagnostics.applicationCount }} app(s) • {{ diagnostics.backupCount }} backup(s)
+              </dd>
             </dl>
+            <div v-if="diagnostics && diagnostics.recentLogLines.length > 0">
+              <div class="small fw-semibold mb-1">Latest Log ({{ diagnostics.latestLogFile }})</div>
+              <pre class="p-2 rounded bg-body-tertiary border small mb-0 overflow-auto" style="max-block-size: 12rem">{{ diagnostics.recentLogLines.join('\n') }}</pre>
+            </div>
           </div>
         </div>
       </div>
@@ -299,7 +347,9 @@ async function browseOverride(repoId: string, currentPath: string): Promise<void
             </div>
 
             <div class="mb-2">
-              <label for="import-file-input" class="form-label small">Choose a <code>config.json</code> file to preview &amp; import</label>
+              <label for="import-file-input" class="form-label small">
+                Choose a <code>config.json</code> or prototype <code>apps.json</code> file to preview &amp; import
+              </label>
               <input
                 id="import-file-input"
                 type="file"
@@ -307,6 +357,19 @@ async function browseOverride(repoId: string, currentPath: string): Promise<void
                 class="form-control form-control-sm"
                 @change="handleFileSelected"
               />
+            </div>
+
+            <div class="form-check mb-2">
+              <input
+                id="import-merge-check"
+                v-model="importMerge"
+                type="checkbox"
+                class="form-check-input"
+                @change="runPreview()"
+              />
+              <label for="import-merge-check" class="form-check-label small">
+                Merge with existing applications instead of replacing all
+              </label>
             </div>
 
             <div v-if="importPreview" class="border rounded p-3 mt-3 bg-body-tertiary">

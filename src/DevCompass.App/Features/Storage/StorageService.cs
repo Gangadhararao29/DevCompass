@@ -238,6 +238,7 @@ public sealed class StorageService : IDisposable
 
     public async Task<ImportPreviewResult> PreviewImportAsync(
         string rawJson,
+        bool merge = false,
         CancellationToken cancellationToken = default)
     {
         await _lock.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -245,7 +246,7 @@ public sealed class StorageService : IDisposable
         {
             var currentResult = await ReadConfigCoreAsync(cancellationToken).ConfigureAwait(false);
             var existingApps = currentResult.Config?.Applications ?? [];
-            return BuildImportPreview(rawJson, existingApps);
+            return BuildImportPreview(rawJson, existingApps, merge);
         }
         finally
         {
@@ -256,6 +257,7 @@ public sealed class StorageService : IDisposable
     public async Task<AppConfig> ApplyImportAsync(
         string rawJson,
         int? expectedRevision,
+        bool merge = false,
         CancellationToken cancellationToken = default)
     {
         await _lock.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -273,14 +275,43 @@ public sealed class StorageService : IDisposable
                 VerifyRevision(expectedRevision.Value, current.Revision);
             }
 
-            var preview = BuildImportPreview(rawJson, current.Applications);
+            var preview = BuildImportPreview(rawJson, current.Applications, merge);
             if (!preview.IsValid || preview.NormalizedConfig is null)
             {
                 throw new StorageValidationException(preview.Errors);
             }
 
             var imported = preview.NormalizedConfig;
-            imported.Revision = current.Revision;
+            if (merge)
+            {
+                var mergedApps = current.Applications.ToList();
+                foreach (var incoming in imported.Applications)
+                {
+                    var idx = mergedApps.FindIndex(a =>
+                        string.Equals(a.Id, incoming.Id, StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(a.Name, incoming.Name, StringComparison.OrdinalIgnoreCase));
+                    if (idx >= 0)
+                    {
+                        incoming.Id = mergedApps[idx].Id;
+                        mergedApps[idx] = incoming;
+                    }
+                    else
+                    {
+                        mergedApps.Add(incoming);
+                    }
+                }
+                imported = new AppConfig
+                {
+                    SchemaVersion = 1,
+                    Revision = current.Revision,
+                    Applications = mergedApps
+                };
+            }
+            else
+            {
+                imported.Revision = current.Revision;
+            }
+
             var saved = await BackupAndSaveConfigAsync(imported, cancellationToken).ConfigureAwait(false);
 
             // Section 8: Clear all command approvals on import.
@@ -502,21 +533,38 @@ public sealed class StorageService : IDisposable
         }
     }
 
-    private static ImportPreviewResult BuildImportPreview(string rawJson, IReadOnlyList<ApplicationRecord> existingApps)
+    private static ImportPreviewResult BuildImportPreview(
+        string rawJson,
+        IReadOnlyList<ApplicationRecord> existingApps,
+        bool merge)
     {
         if (string.IsNullOrWhiteSpace(rawJson))
         {
             return new ImportPreviewResult(false, ["Import JSON is empty."], [], [], [], 0, null);
         }
 
-        AppConfig? parsed;
-        try
+        AppConfig? parsed = null;
+        var warnings = new List<string>();
+
+        if (PrototypeImporter.TryConvertPrototypeAppsJson(rawJson, out var converted, out var protoWarnings, out var protoErrors))
         {
-            parsed = JsonSerializer.Deserialize<AppConfig>(rawJson, JsonOptions);
+            warnings.AddRange(protoWarnings);
+            if (protoErrors.Count > 0)
+            {
+                return new ImportPreviewResult(false, protoErrors, warnings, [], [], 0, null);
+            }
+            parsed = converted;
         }
-        catch (JsonException ex)
+        else
         {
-            return new ImportPreviewResult(false, [$"Invalid JSON: {ex.Message}"], [], [], [], 0, null);
+            try
+            {
+                parsed = JsonSerializer.Deserialize<AppConfig>(rawJson, JsonOptions);
+            }
+            catch (JsonException ex)
+            {
+                return new ImportPreviewResult(false, [$"Invalid JSON: {ex.Message}"], [], [], [], 0, null);
+            }
         }
 
         if (parsed is null)
@@ -527,7 +575,7 @@ public sealed class StorageService : IDisposable
         var errors = ConfigValidator.NormalizeAndValidateConfig(parsed);
         if (errors.Count > 0)
         {
-            return new ImportPreviewResult(false, errors, [], [], [], 0, null);
+            return new ImportPreviewResult(false, errors, warnings, [], [], 0, null);
         }
 
         var existingById = existingApps.ToDictionary(a => a.Id, StringComparer.OrdinalIgnoreCase);
@@ -559,10 +607,9 @@ public sealed class StorageService : IDisposable
             }
         }
 
-        var warnings = new List<string>
-        {
-            "Applying an import replaces the current application configuration (a backup is created first) and clears all saved command approvals."
-        };
+        warnings.Add(merge
+            ? "Applying a merge import adds/updates matching applications (a backup is created first) and clears all saved command approvals."
+            : "Applying an import replaces the current application configuration (a backup is created first) and clears all saved command approvals.");
 
         return new ImportPreviewResult(true, [], warnings, added, updated, unchanged, parsed);
     }

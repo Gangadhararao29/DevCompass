@@ -109,7 +109,7 @@ public static class AppHostBuilder
             {
                 app = "DevCompass",
                 version,
-                milestone = "M3",
+                milestone = "M4",
                 port = GetBoundPort(),
                 dataDirectory = paths.DataDirectory,
                 startedAtUtc
@@ -121,6 +121,7 @@ public static class AppHostBuilder
         app.MapLaunchEndpoints();
         app.MapDiscoveryEndpoints();
         app.MapRunsEndpoints();
+        app.MapDiagnosticsEndpoints();
 
         if (serverOptions.UseEmbeddedUi)
         {

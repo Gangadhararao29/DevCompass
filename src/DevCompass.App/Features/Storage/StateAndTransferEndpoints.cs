@@ -8,7 +8,7 @@ public sealed record FolderDialogRequest(string? InitialPath);
 
 public sealed record RecoverBackupRequest(string? BackupFileName);
 
-public sealed record ImportConfigRequest(string RawJson, bool Apply = false, int? ExpectedRevision = null);
+public sealed record ImportConfigRequest(string RawJson, bool Apply = false, int? ExpectedRevision = null, bool Merge = false);
 
 public static class StateAndTransferEndpoints
 {
@@ -92,7 +92,7 @@ public static class StateAndTransferEndpoints
         {
             if (!request.Apply)
             {
-                var preview = await storage.PreviewImportAsync(request.RawJson, ct).ConfigureAwait(false);
+                var preview = await storage.PreviewImportAsync(request.RawJson, request.Merge, ct).ConfigureAwait(false);
                 return Results.Ok(preview);
             }
 
@@ -101,6 +101,7 @@ public static class StateAndTransferEndpoints
                 var config = await storage.ApplyImportAsync(
                     request.RawJson,
                     request.ExpectedRevision,
+                    request.Merge,
                     ct).ConfigureAwait(false);
 
                 return Results.Ok(config);

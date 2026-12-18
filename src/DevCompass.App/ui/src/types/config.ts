@@ -87,6 +87,25 @@ export interface ImportPreviewResult {
   normalizedConfig: AppConfig | null;
 }
 
+export interface DiagnosticsSnapshot {
+  appVersion: string;
+  milestone: string;
+  runtimeDescription: string;
+  osDescription: string;
+  port: number | null;
+  dataDirectory: string;
+  logsDirectory: string;
+  backupsDirectory: string;
+  configExists: boolean;
+  configIsCorrupt: boolean;
+  configRevision: number | null;
+  applicationCount: number;
+  backupCount: number;
+  activeRunCount: number;
+  latestLogFile: string | null;
+  recentLogLines: string[];
+}
+
 export interface GitHubLinks {
   repo: string;
   pullRequests: string;

@@ -5,6 +5,7 @@ import type {
   ApplicationRecord,
   BackupEntry,
   ConfigLoadResult,
+  DiagnosticsSnapshot,
   ImportPreviewResult,
   UserState
 } from '../types/config';
@@ -76,20 +77,28 @@ export async function recoverBackup(backupFileName?: string): Promise<AppConfig>
   });
 }
 
-export async function previewImport(rawJson: string): Promise<ImportPreviewResult> {
+export async function previewImport(rawJson: string, merge = false): Promise<ImportPreviewResult> {
   return apiFetch<ImportPreviewResult>('/api/import', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ rawJson, apply: false })
+    body: JSON.stringify({ rawJson, apply: false, merge })
   });
 }
 
-export async function applyImport(rawJson: string, expectedRevision?: number): Promise<AppConfig> {
+export async function applyImport(
+  rawJson: string,
+  expectedRevision?: number,
+  merge = false
+): Promise<AppConfig> {
   return apiFetch<AppConfig>('/api/import', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ rawJson, apply: true, expectedRevision: expectedRevision ?? null })
+    body: JSON.stringify({ rawJson, apply: true, expectedRevision: expectedRevision ?? null, merge })
   });
+}
+
+export async function getDiagnostics(): Promise<DiagnosticsSnapshot> {
+  return apiFetch<DiagnosticsSnapshot>('/api/diagnostics');
 }
 
 export async function downloadExport(): Promise<void> {

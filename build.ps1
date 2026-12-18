@@ -58,4 +58,17 @@ if (-not $SkipPublish) {
 
     $sizeMb = [math]::Round((Get-Item $exePath).Length / 1MB, 2)
     Write-Host "Published: $exePath ($sizeMb MB)" -ForegroundColor Green
+
+    $zipPath = Join-Path $root 'artifacts\DevCompass-v1.0.0-win-x64.zip'
+    if (Test-Path $zipPath) {
+        Remove-Item $zipPath -Force
+    }
+    $readmePath = Join-Path $root 'README.md'
+    $filesToZip = @($exePath)
+    if (Test-Path $readmePath) {
+        $filesToZip += $readmePath
+    }
+    Compress-Archive -Path $filesToZip -DestinationPath $zipPath -CompressionLevel Optimal
+    $zipMb = [math]::Round((Get-Item $zipPath).Length / 1MB, 2)
+    Write-Host "Packaged ZIP: $zipPath ($zipMb MB)" -ForegroundColor Green
 }
