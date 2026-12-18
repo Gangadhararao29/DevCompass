@@ -79,6 +79,7 @@ export const useCompassStore = defineStore('compass', () => {
 
   function applyTheme(theme: 'light' | 'dark'): void {
     document.documentElement.setAttribute('data-bs-theme', theme);
+    document.documentElement.style.colorScheme = theme;
   }
 
   function announce(message: string): void {

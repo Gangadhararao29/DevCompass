@@ -37,7 +37,6 @@ const store = useCompassStore();
 const runsStore = useRunsStore();
 const router = useRouter();
 
-const sidebarFilter = ref('');
 const copiedKey = ref<string | null>(null);
 const actionMessage = ref<{ type: 'success' | 'info' | 'danger'; text: string; details?: string | null } | null>(null);
 
@@ -63,15 +62,6 @@ const prodConfirm = ref<{
   payload: LaunchActionRequest;
   message: string;
 } | null>(null);
-
-const filteredApplications = computed(() => {
-  const q = sidebarFilter.value.trim().toLowerCase();
-  if (!q) return store.applications;
-  return store.applications.filter((app) => {
-    const text = `${app.name} ${app.description} ${app.tags.join(' ')}`.toLowerCase();
-    return text.includes(q);
-  });
-});
 
 interface ResourceGroup {
   key: string;
@@ -531,98 +521,7 @@ function formatIdeName(ide: string): string {
       </div>
     </div>
 
-    <div v-else-if="store.applications.length > 0" class="d-flex flex-column flex-lg-row gap-3">
-      <aside class="workspace-sidebar">
-        <div class="card">
-          <div class="card-body p-3">
-            <search>
-              <label for="sidebar-app-search" class="visually-hidden">Filter applications</label>
-              <input
-                id="sidebar-app-search"
-                v-model="sidebarFilter"
-                type="search"
-                class="form-control form-control-sm mb-3"
-                placeholder="Filter applications..."
-                autocorrect="off"
-                autocapitalize="none"
-                spellcheck="false"
-              />
-            </search>
-
-            <div v-if="store.favouriteApps.length > 0 && !sidebarFilter" class="mb-3">
-              <h2 class="h6 text-uppercase text-body-secondary small mb-2">Favourites</h2>
-              <ul class="list-group list-group-flush">
-                <li v-for="app in store.favouriteApps" :key="`fav-${app.id}`" class="list-group-item px-0 py-1 border-0">
-                  <button
-                    type="button"
-                    class="btn btn-sm w-100 text-start"
-                    :class="app.id === store.selectedAppId ? 'btn-primary' : 'btn-outline-secondary'"
-                    @click="store.selectApplication(app.id)"
-                  >
-                    {{ app.name }}
-                  </button>
-                </li>
-              </ul>
-            </div>
-
-            <div v-if="store.recentApps.length > 0 && !sidebarFilter" class="mb-3">
-              <h2 class="h6 text-uppercase text-body-secondary small mb-2">Recent</h2>
-              <ul class="list-group list-group-flush">
-                <li v-for="app in store.recentApps.slice(0, 5)" :key="`rec-${app.id}`" class="list-group-item px-0 py-1 border-0">
-                  <button
-                    type="button"
-                    class="btn btn-sm btn-link text-start text-decoration-none w-100 px-1 py-0"
-                    @click="store.selectApplication(app.id)"
-                  >
-                    {{ app.name }}
-                  </button>
-                </li>
-              </ul>
-            </div>
-
-            <div class="d-flex align-items-center justify-content-between mb-2">
-              <h2 class="h6 text-uppercase text-body-secondary small mb-0">Projects</h2>
-              <RouterLink to="/editor?new=1" class="btn btn-outline-primary btn-sm py-0 px-2">
-                + New
-              </RouterLink>
-            </div>
-
-            <p v-if="filteredApplications.length === 0" class="small text-body-secondary mb-0">
-              No applications match "{{ sidebarFilter }}".
-            </p>
-
-            <ul v-else class="list-group">
-              <li
-                v-for="app in filteredApplications"
-                :key="app.id"
-                class="list-group-item p-1 d-flex align-items-center gap-1"
-                :class="{ active: app.id === store.selectedAppId }"
-              >
-                <button
-                  type="button"
-                  class="btn btn-sm text-start flex-grow-1 border-0"
-                  :class="app.id === store.selectedAppId ? 'text-white fw-semibold' : 'text-body'"
-                  @click="store.selectApplication(app.id)"
-                >
-                  {{ app.name }}
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-sm border-0 p-1"
-                  :class="app.id === store.selectedAppId ? 'text-white' : 'text-warning'"
-                  :aria-label="`${store.isFavourite(app.id) ? 'Unfavourite' : 'Favourite'} ${app.name}`"
-                  :aria-pressed="store.isFavourite(app.id)"
-                  @click="store.toggleFavourite(app.id)"
-                >
-                  <Star :size="15" :fill="store.isFavourite(app.id) ? 'currentColor' : 'none'" aria-hidden="true" />
-                </button>
-              </li>
-            </ul>
-          </div>
-        </div>
-      </aside>
-
-      <section v-if="store.selectedApp" class="flex-grow-1 min-w-0">
+    <section v-else-if="store.selectedApp" class="min-w-0">
         <div class="card mb-3">
           <div class="card-body">
             <div class="d-flex flex-wrap align-items-start justify-content-between gap-2">
@@ -1157,8 +1056,7 @@ function formatIdeName(ide: string): string {
             </div>
           </template>
         </div>
-      </section>
-    </div>
+    </section>
 
     <ConfirmDialog
       :open="Boolean(prodConfirm?.open)"
