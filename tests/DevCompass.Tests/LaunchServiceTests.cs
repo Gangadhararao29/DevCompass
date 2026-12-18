@@ -57,6 +57,7 @@ public sealed class LaunchServiceTests : IDisposable
         {
             Id = "app-1",
             Name = "Sample",
+            RootPath = _tempDir,
             Repositories =
             [
                 new RepositoryRecord

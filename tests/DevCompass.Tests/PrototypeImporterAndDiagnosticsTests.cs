@@ -112,7 +112,7 @@ public sealed class PrototypeImporterAndDiagnosticsTests : IAsyncLifetime
     public async Task ImportEndpoint_AcceptsPrototypeAppsJson_MergeMode_AndClearsApprovals()
     {
         var storage = _app.Services.GetRequiredService<StorageService>();
-        await storage.CreateApplicationAsync(1, new ApplicationRecord { Id = "existing-1", Name = "ExistingApp" });
+        await storage.CreateApplicationAsync(1, new ApplicationRecord { Id = "existing-1", Name = "ExistingApp", RootPath = @"C:\src\existing" });
         await storage.SaveStateAsync(new UserState
         {
             CommandApprovals = new Dictionary<string, string> { ["cmd-1"] = "old-hash" }

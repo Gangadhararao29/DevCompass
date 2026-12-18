@@ -189,6 +189,7 @@ public sealed class StorageServiceTests : IDisposable
             Name = name,
             Description = "Synthetic test app",
             Tags = ["test"],
+            RootPath = @"C:\src",
             Repositories =
             [
                 new RepositoryRecord { Id = Guid.NewGuid().ToString("D"), Name = "Backend", Type = "backend", LocalPath = @"C:\src\api" },

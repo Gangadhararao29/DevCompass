@@ -22,8 +22,15 @@ public static class StateAndTransferEndpoints
 
         app.MapPut("/api/state", async (UserState state, StorageService storage, CancellationToken ct) =>
         {
-            var saved = await storage.SaveStateAsync(state, ct).ConfigureAwait(false);
-            return Results.Ok(saved);
+            try
+            {
+                var saved = await storage.SaveStateAsync(state, validateRepoOverrides: true, ct).ConfigureAwait(false);
+                return Results.Ok(saved);
+            }
+            catch (StorageValidationException ex)
+            {
+                return AppsEndpoints.ValidationProblem(ex);
+            }
         });
 
         app.MapPost("/api/dialogs/folder", async (

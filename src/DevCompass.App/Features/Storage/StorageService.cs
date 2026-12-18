@@ -71,7 +71,7 @@ public sealed class StorageService : IDisposable
                 ? Guid.NewGuid().ToString("D")
                 : application.Id.Trim();
 
-            var errors = ConfigValidator.NormalizeAndValidateApplication(application);
+            var errors = ConfigValidator.NormalizeAndValidateApplication(application, requireRootPath: true);
             if (current.Applications.Any(a => string.Equals(a.Id, application.Id, StringComparison.OrdinalIgnoreCase)))
             {
                 errors = [.. errors, $"An application with id '{application.Id}' already exists."];
@@ -113,8 +113,10 @@ public sealed class StorageService : IDisposable
                 throw new StorageNotFoundException($"Application '{id}' was not found.");
             }
 
-            updated.Id = current.Applications[index].Id;
-            var errors = ConfigValidator.NormalizeAndValidateApplication(updated);
+            var existing = current.Applications[index];
+            updated.Id = existing.Id;
+            var requireRootPath = !string.IsNullOrWhiteSpace(existing.RootPath);
+            var errors = ConfigValidator.NormalizeAndValidateApplication(updated, requireRootPath: requireRootPath);
             if (current.Applications.Where((_, i) => i != index)
                 .Any(a => string.Equals(a.Name, updated.Name, StringComparison.OrdinalIgnoreCase)))
             {
@@ -371,12 +373,34 @@ public sealed class StorageService : IDisposable
         }
     }
 
-    public async Task<UserState> SaveStateAsync(UserState state, CancellationToken cancellationToken = default)
+    public Task<UserState> SaveStateAsync(UserState state, CancellationToken cancellationToken = default)
+    {
+        return SaveStateAsync(state, validateRepoOverrides: false, cancellationToken);
+    }
+
+    public async Task<UserState> SaveStateAsync(
+        UserState state,
+        bool validateRepoOverrides,
+        CancellationToken cancellationToken = default)
     {
         await _lock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             NormalizeState(state);
+
+            if (validateRepoOverrides)
+            {
+                var configResult = await ReadConfigCoreAsync(cancellationToken).ConfigureAwait(false);
+                if (!configResult.IsCorrupt && configResult.Config is not null)
+                {
+                    var errors = ValidateRepositoryOverrides(state, configResult.Config);
+                    if (errors.Count > 0)
+                    {
+                        throw new StorageValidationException(errors);
+                    }
+                }
+            }
+
             await SaveStateCoreAsync(state, cancellationToken).ConfigureAwait(false);
             return state;
         }
@@ -384,6 +408,54 @@ public sealed class StorageService : IDisposable
         {
             _lock.Release();
         }
+    }
+
+    private static List<string> ValidateRepositoryOverrides(UserState state, AppConfig config)
+    {
+        var errors = new List<string>();
+        var repoLookup = config.Applications
+            .SelectMany(app => app.Repositories.Select(repo => (App: app, Repo: repo)))
+            .ToDictionary(x => x.Repo.Id, x => x, StringComparer.OrdinalIgnoreCase);
+
+        var cleaned = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var kvp in state.LocalRepositoryPathOverrides)
+        {
+            var repoId = kvp.Key?.Trim() ?? string.Empty;
+            var rawPath = kvp.Value?.Trim().Trim('"') ?? string.Empty;
+            if (string.IsNullOrEmpty(repoId) || string.IsNullOrEmpty(rawPath))
+            {
+                continue;
+            }
+
+            if (repoLookup.TryGetValue(repoId, out var match))
+            {
+                if (!string.IsNullOrWhiteSpace(match.App.RootPath))
+                {
+                    if (!PathGuard.TryResolveInsideRoot(match.App.RootPath, rawPath, out var resolved, out var pathError))
+                    {
+                        errors.Add($"Local override for '{match.Repo.Name}' in '{match.App.Name}': {pathError}");
+                        continue;
+                    }
+                    cleaned[repoId] = Path.IsPathFullyQualified(rawPath) ? resolved : rawPath;
+                }
+                else if (!PathGuard.TryNormalizeRootPath(rawPath, out var normalized, out var pathError))
+                {
+                    errors.Add($"Local override for '{match.Repo.Name}' in '{match.App.Name}': {pathError}");
+                    continue;
+                }
+                else
+                {
+                    cleaned[repoId] = normalized;
+                }
+            }
+            else
+            {
+                cleaned[repoId] = rawPath;
+            }
+        }
+
+        state.LocalRepositoryPathOverrides = cleaned;
+        return errors;
     }
 
     private async Task<ConfigLoadResult> ReadConfigCoreAsync(CancellationToken cancellationToken)

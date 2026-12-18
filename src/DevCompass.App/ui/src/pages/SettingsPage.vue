@@ -153,11 +153,24 @@ async function confirmRestore(): Promise<void> {
   }
 }
 
-async function browseOverride(repoId: string, currentPath: string): Promise<void> {
+async function saveRepoOverride(appRootPath: string, repoId: string, localPath: string): Promise<void> {
+  importError.value = null;
+  const trimmed = localPath.trim();
+  if (trimmed && appRootPath.trim() && !isCandidateInsideRoot(appRootPath, trimmed)) {
+    importError.value = `Override path '${trimmed}' must stay inside project root '${appRootPath}'.`;
+    return;
+  }
+  const saved = await store.setRepoPathOverride(repoId, trimmed);
+  if (!saved) {
+    importError.value = store.error ?? 'Could not save repository path override.';
+  }
+}
+
+async function browseOverride(appRootPath: string, repoId: string, currentPath: string): Promise<void> {
   try {
     const result = await configApi.pickFolder(currentPath || undefined);
     if (!result.cancelled && result.path) {
-      await store.setRepoPathOverride(repoId, result.path);
+      await saveRepoOverride(appRootPath, repoId, result.path);
     }
   } catch (err) {
     importError.value = formatError(err, 'Could not pick folder.');
@@ -269,12 +282,12 @@ async function browseOverride(repoId: string, currentPath: string): Promise<void
                     class="form-control"
                     :placeholder="repo.localPath || 'No shared path'"
                     :value="store.state.localRepositoryPathOverrides[repo.id] ?? ''"
-                    @change="(e) => store.setRepoPathOverride(repo.id, (e.target as HTMLInputElement).value)"
+                    @change="(e) => saveRepoOverride(app.rootPath, repo.id, (e.target as HTMLInputElement).value)"
                   />
                   <button
                     type="button"
                     class="btn btn-outline-secondary"
-                    @click="browseOverride(repo.id, store.effectiveRepoPath(repo, app.rootPath).path)"
+                    @click="browseOverride(app.rootPath, repo.id, store.effectiveRepoPath(repo, app.rootPath).path)"
                   >
                     <FolderOpen :size="14" aria-hidden="true" />
                   </button>
@@ -282,7 +295,7 @@ async function browseOverride(repoId: string, currentPath: string): Promise<void
                     v-if="store.state.localRepositoryPathOverrides[repo.id]"
                     type="button"
                     class="btn btn-outline-danger"
-                    @click="store.setRepoPathOverride(repo.id, '')"
+                    @click="saveRepoOverride(app.rootPath, repo.id, '')"
                   >
                     Clear
                   </button>

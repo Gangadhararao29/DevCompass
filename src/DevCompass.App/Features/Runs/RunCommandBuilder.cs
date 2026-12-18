@@ -142,6 +142,7 @@ public sealed class RunCommandBuilder
         else if (!string.IsNullOrWhiteSpace(request.ProjectPath))
         {
             if (!PathGuard.TryResolveInsideRoot(repoRoot, request.ProjectPath, out var fullProj, out var projError) ||
+                (!string.IsNullOrWhiteSpace(app.RootPath) && !PathGuard.TryResolveInsideRoot(app.RootPath, fullProj, out _, out projError)) ||
                 !File.Exists(fullProj))
             {
                 throw new RunPreconditionException(projError ?? "Selected project file does not exist inside the repository folder.", 404);

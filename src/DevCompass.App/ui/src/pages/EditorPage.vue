@@ -25,6 +25,7 @@ const route = useRoute();
 const router = useRouter();
 
 const isNewMode = ref(true);
+const hadRootPath = ref(false);
 const draft = ref<ApplicationRecord>(createBlankApp());
 const tagsText = ref('');
 const validationErrors = ref<string[]>([]);
@@ -66,6 +67,7 @@ function loadFromSelection(): void {
 
   if (queryNew) {
     isNewMode.value = true;
+    hadRootPath.value = false;
     draft.value = createBlankApp();
     tagsText.value = '';
     return;
@@ -78,10 +80,12 @@ function loadFromSelection(): void {
     const cloned = JSON.parse(JSON.stringify(existing)) as ApplicationRecord;
     cloned.rootPath = cloned.rootPath ?? '';
     cloned.folders = cloned.folders ?? [];
+    hadRootPath.value = Boolean(cloned.rootPath.trim());
     draft.value = cloned;
     tagsText.value = existing.tags.join(', ');
   } else {
     isNewMode.value = true;
+    hadRootPath.value = false;
     draft.value = createBlankApp();
     tagsText.value = '';
   }
@@ -94,6 +98,8 @@ watch(
   },
   { immediate: true }
 );
+
+const rootPathRequired = computed(() => isNewMode.value || hadRootPath.value);
 
 const appNameError = computed(() => {
   if (!draft.value.name.trim()) return 'Project name is required.';
@@ -360,6 +366,9 @@ function validateForm(): string[] {
   }
 
   const root = draft.value.rootPath.trim();
+  if (rootPathRequired.value && !root) {
+    errors.push('Project root folder is required.');
+  }
 
   for (const repo of draft.value.repositories) {
     const repoLabel = repo.name.trim() || 'unnamed';
@@ -554,13 +563,17 @@ async function reloadAfterConflict(): Promise<void> {
               <input id="app-tags" v-model="tagsText" type="text" class="form-control" placeholder="web, internal, dotnet" />
             </div>
             <div class="col-12">
-              <label for="app-root-path" class="form-label">Project Root Folder</label>
+              <label for="app-root-path" class="form-label">
+                Project Root Folder <span v-if="rootPathRequired" aria-hidden="true">*</span>
+              </label>
               <div class="input-group">
                 <input
                   id="app-root-path"
                   v-model="draft.rootPath"
                   type="text"
                   class="form-control"
+                  :required="rootPathRequired"
+                  :aria-invalid="rootPathRequired && !draft.rootPath.trim() && validationErrors.length > 0"
                   placeholder="e.g. D:\Code\CompanyProject"
                 />
                 <button type="button" class="btn btn-outline-secondary d-inline-flex align-items-center gap-1" @click="browseProjectRoot()">
@@ -715,6 +728,12 @@ async function reloadAfterConflict(): Promise<void> {
                     class="form-control form-control-sm"
                     placeholder="Relative to repo root"
                   />
+                  <div
+                    v-if="cmd.workingDirectory.trim() && (draft.rootPath.trim() || repo.localPath.trim()) && !isCandidateInsideRoot(draft.rootPath.trim() && repo.localPath.trim() ? resolvePathUnderRoot(draft.rootPath, repo.localPath) : repo.localPath.trim() || draft.rootPath.trim(), cmd.workingDirectory)"
+                    class="text-danger small mt-1"
+                  >
+                    Working directory must stay inside repository folder.
+                  </div>
                 </div>
                 <div class="col-md-1">
                   <button type="button" class="btn btn-outline-danger btn-sm w-100" aria-label="Remove command" @click="repo.commands.splice(cIdx, 1)">
@@ -769,6 +788,12 @@ async function reloadAfterConflict(): Promise<void> {
                   <button type="button" class="btn btn-outline-secondary" @click="browseProjectFolder(folder)">
                     <FolderOpen :size="14" aria-hidden="true" />
                   </button>
+                </div>
+                <div
+                  v-if="draft.rootPath.trim() && folder.localPath.trim() && !isCandidateInsideRoot(draft.rootPath, folder.localPath)"
+                  class="text-danger small mt-1"
+                >
+                  Path must stay inside the project root folder.
                 </div>
               </div>
               <div class="col-md-2">

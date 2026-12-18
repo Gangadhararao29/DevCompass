@@ -62,6 +62,7 @@ public sealed class RunManagerAndApprovalTests : IAsyncLifetime
         {
             Id = appId,
             Name = "JobTreeTestApp",
+            RootPath = _tempDir,
             Repositories =
             [
                 new RepositoryRecord
@@ -190,6 +191,7 @@ public sealed class RunManagerAndApprovalTests : IAsyncLifetime
         {
             Id = appId,
             Name = "MissingToolsApp",
+            RootPath = _tempDir,
             Repositories =
             [
                 new RepositoryRecord

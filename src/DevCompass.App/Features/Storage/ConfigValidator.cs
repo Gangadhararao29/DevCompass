@@ -67,7 +67,10 @@ public static class ConfigValidator
         return errors;
     }
 
-    public static IReadOnlyList<string> NormalizeAndValidateApplication(ApplicationRecord app, string prefix = "application")
+    public static IReadOnlyList<string> NormalizeAndValidateApplication(
+        ApplicationRecord app,
+        string prefix = "application",
+        bool requireRootPath = false)
     {
         var errors = new List<string>();
 
@@ -91,17 +94,21 @@ public static class ConfigValidator
         }
 
         string? validRootPath = null;
-        if (!string.IsNullOrEmpty(app.RootPath))
+        if (string.IsNullOrWhiteSpace(app.RootPath))
         {
-            if (PathGuard.TryNormalizeRootPath(app.RootPath, out var normalizedRoot, out var rootError))
+            if (requireRootPath)
             {
-                app.RootPath = normalizedRoot;
-                validRootPath = normalizedRoot;
+                errors.Add($"{prefix}: Project root folder is required.");
             }
-            else
-            {
-                errors.Add($"{prefix}: {rootError}");
-            }
+        }
+        else if (PathGuard.TryNormalizeRootPath(app.RootPath, out var normalizedRoot, out var rootError))
+        {
+            app.RootPath = normalizedRoot;
+            validRootPath = normalizedRoot;
+        }
+        else
+        {
+            errors.Add($"{prefix}: {rootError}");
         }
 
         foreach (var repo in app.Repositories)
@@ -155,13 +162,18 @@ public static class ConfigValidator
                     errors.Add($"{prefix}: Repository '{repo.Name}': {pathError}");
                 }
             }
-            else if (Path.IsPathRooted(repo.LocalPath) && !Path.IsPathFullyQualified(repo.LocalPath))
+            else if (!Path.IsPathFullyQualified(repo.LocalPath))
             {
-                errors.Add($"{prefix}: Repository '{repo.Name}' local folder path '{repo.LocalPath}' must be a fully qualified path.");
+                errors.Add($"{prefix}: Repository '{repo.Name}' local folder path '{repo.LocalPath}' must be a fully qualified path when project root folder is not set.");
             }
-            else if (Path.IsPathFullyQualified(repo.LocalPath))
+            else if (PathGuard.TryNormalizeRootPath(repo.LocalPath, out var normalizedRepoPath, out var repoPathError))
             {
-                resolvedRepoRoot = PathGuard.TrimTrailingSeparators(Path.GetFullPath(repo.LocalPath));
+                repo.LocalPath = normalizedRepoPath;
+                resolvedRepoRoot = normalizedRepoPath;
+            }
+            else
+            {
+                errors.Add($"{prefix}: Repository '{repo.Name}': {repoPathError}");
             }
 
             foreach (var cmd in repo.Commands)
@@ -233,9 +245,17 @@ public static class ConfigValidator
                     errors.Add($"{prefix}: Project folder '{folder.Name}': {folderError}");
                 }
             }
-            else if (Path.IsPathRooted(folder.LocalPath) && !Path.IsPathFullyQualified(folder.LocalPath))
+            else if (!Path.IsPathFullyQualified(folder.LocalPath))
             {
-                errors.Add($"{prefix}: Project folder '{folder.Name}' local folder path '{folder.LocalPath}' must be a fully qualified path.");
+                errors.Add($"{prefix}: Project folder '{folder.Name}' local folder path '{folder.LocalPath}' must be a fully qualified path when project root folder is not set.");
+            }
+            else if (PathGuard.TryNormalizeRootPath(folder.LocalPath, out var normalizedFolderPath, out var folderPathError))
+            {
+                folder.LocalPath = normalizedFolderPath;
+            }
+            else
+            {
+                errors.Add($"{prefix}: Project folder '{folder.Name}': {folderPathError}");
             }
         }
 

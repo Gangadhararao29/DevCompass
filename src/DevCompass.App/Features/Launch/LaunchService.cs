@@ -193,6 +193,7 @@ public sealed class LaunchService
         if (!string.IsNullOrWhiteSpace(request.ProjectPath))
         {
             if (!PathGuard.TryResolveInsideRoot(repoPath, request.ProjectPath, out var candidate, out var pathError) ||
+                (!string.IsNullOrWhiteSpace(app.RootPath) && !PathGuard.TryResolveInsideRoot(app.RootPath, candidate, out _, out pathError)) ||
                 !File.Exists(candidate))
             {
                 throw new ActionValidationException(pathError ?? "Selected solution/project file does not exist inside the repository folder.");
@@ -211,7 +212,10 @@ public sealed class LaunchService
             targetPath = Directory.EnumerateFiles(repoPath, "*.sln", SearchOption.AllDirectories)
                 .Concat(Directory.EnumerateFiles(repoPath, "*.slnx", SearchOption.AllDirectories))
                 .Concat(Directory.EnumerateFiles(repoPath, "*.csproj", SearchOption.AllDirectories))
-                .FirstOrDefault(p => !IsIgnoredBuildPath(p))
+                .FirstOrDefault(p =>
+                    !IsIgnoredBuildPath(p) &&
+                    PathGuard.IsPathInside(p, repoPath) &&
+                    (string.IsNullOrWhiteSpace(app.RootPath) || PathGuard.IsPathInside(p, app.RootPath)))
                 ?? throw new ActionValidationException($"No .sln, .slnx, or .csproj file was found under '{repoPath}'.");
         }
 
@@ -442,7 +446,17 @@ public sealed class LaunchService
         var rawPath = ResolveRepositoryPath(repo, state);
         if (string.IsNullOrWhiteSpace(app.RootPath))
         {
-            return rawPath;
+            if (string.IsNullOrWhiteSpace(rawPath))
+            {
+                return string.Empty;
+            }
+
+            if (!PathGuard.TryNormalizeRootPath(rawPath, out var normalized, out var normError))
+            {
+                throw new ActionValidationException(normError ?? $"Repository '{repo.Name}' path is invalid.");
+            }
+
+            return normalized;
         }
 
         if (!PathGuard.TryResolveInsideRoot(app.RootPath, rawPath, out var resolved, out var error))
@@ -473,7 +487,15 @@ public sealed class LaunchService
 
         if (string.IsNullOrWhiteSpace(app.RootPath))
         {
-            return folder.LocalPath.Trim().Trim('"');
+            if (string.IsNullOrWhiteSpace(folder.LocalPath))
+            {
+                return string.Empty;
+            }
+            if (!PathGuard.TryNormalizeRootPath(folder.LocalPath, out var normalized, out var normError))
+            {
+                throw new ActionValidationException(normError ?? $"Project folder '{folder.Name}' path is invalid.");
+            }
+            return normalized;
         }
 
         if (!PathGuard.TryResolveInsideRoot(app.RootPath, folder.LocalPath, out var resolved, out var error))
@@ -519,7 +541,10 @@ public sealed class LaunchService
         {
             throw new ActionValidationException($"{label} has no local folder configured.");
         }
-        var full = Path.GetFullPath(path.Trim().Trim('"'));
+        if (!PathGuard.TryNormalizeRootPath(path, out var full, out var err))
+        {
+            throw new ActionValidationException(err ?? $"{label} path is invalid.");
+        }
         if (!Directory.Exists(full))
         {
             throw new ActionValidationException($"{label} folder does not exist: '{full}'.", 404);

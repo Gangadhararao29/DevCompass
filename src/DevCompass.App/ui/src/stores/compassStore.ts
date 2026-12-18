@@ -118,13 +118,18 @@ export const useCompassStore = defineStore('compass', () => {
     }
   }
 
-  async function persistState(nextState: UserState): Promise<void> {
+  async function persistState(nextState: UserState): Promise<boolean> {
+    const previous = state.value;
     state.value = nextState;
     applyTheme(nextState.theme);
     try {
       state.value = await configApi.saveState(nextState);
+      return true;
     } catch (err) {
+      state.value = previous;
+      applyTheme(previous.theme);
       error.value = formatError(err, 'Failed to save personal settings.');
+      return false;
     }
   }
 
@@ -173,7 +178,7 @@ export const useCompassStore = defineStore('compass', () => {
     });
   }
 
-  async function setRepoPathOverride(repoId: string, localPath: string): Promise<void> {
+  async function setRepoPathOverride(repoId: string, localPath: string): Promise<boolean> {
     const nextOverrides = { ...state.value.localRepositoryPathOverrides };
     const trimmed = localPath.trim();
     if (trimmed) {
@@ -182,7 +187,7 @@ export const useCompassStore = defineStore('compass', () => {
       delete nextOverrides[repoId];
     }
 
-    await persistState({
+    return await persistState({
       ...state.value,
       localRepositoryPathOverrides: nextOverrides
     });

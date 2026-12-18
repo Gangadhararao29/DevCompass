@@ -70,6 +70,7 @@ public sealed class AppsAndTransferEndpointsTests : IAsyncLifetime
             Name = "Sample App",
             Description = "E2E test app",
             Tags = ["api", "ui"],
+            RootPath = @"C:\src",
             Repositories =
             [
                 new RepositoryRecord

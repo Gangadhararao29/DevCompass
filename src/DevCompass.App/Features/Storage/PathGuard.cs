@@ -22,7 +22,47 @@ public static class PathGuard
 
         try
         {
-            normalizedRoot = TrimTrailingSeparators(Path.GetFullPath(trimmed));
+            var candidate = TrimTrailingSeparators(Path.GetFullPath(trimmed));
+            if (File.Exists(candidate))
+            {
+                error = $"Root folder path '{trimmed}' points to a file, not a folder.";
+                return false;
+            }
+
+            if (TryGetReparsePointAttributes(candidate, out var attrs))
+            {
+                if ((attrs & FileAttributes.Directory) == 0)
+                {
+                    error = $"Root folder path '{trimmed}' points to a file, not a folder.";
+                    return false;
+                }
+
+                try
+                {
+                    var resolvedTarget = Directory.ResolveLinkTarget(candidate, returnFinalTarget: true);
+                    if (resolvedTarget is null)
+                    {
+                        var info = new DirectoryInfo(candidate);
+                        if (info.LinkTarget is not null)
+                        {
+                            error = $"Root folder path '{trimmed}' points to an unresolvable symbolic link.";
+                            return false;
+                        }
+                    }
+                    else if (!Directory.Exists(resolvedTarget.FullName))
+                    {
+                        error = $"Root folder path '{trimmed}' points to a missing symbolic link target '{resolvedTarget.FullName}'.";
+                        return false;
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    error = $"Root folder path '{trimmed}' cannot be resolved: {ex.Message}";
+                    return false;
+                }
+            }
+
+            normalizedRoot = candidate;
             return true;
         }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
@@ -132,25 +172,70 @@ public static class PathGuard
 
     private static string ResolveCanonicalDirectoryRoot(string normalizedRoot)
     {
-        if (!Directory.Exists(normalizedRoot))
+        var pathRoot = Path.GetPathRoot(normalizedRoot);
+        if (string.IsNullOrEmpty(pathRoot))
         {
             return normalizedRoot;
         }
 
+        var relative = Path.GetRelativePath(pathRoot, normalizedRoot);
+        if (relative == ".")
+        {
+            return normalizedRoot;
+        }
+
+        var segments = relative.Split(
+            [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
+            StringSplitOptions.RemoveEmptyEntries);
+
+        var current = pathRoot;
+        foreach (var segment in segments)
+        {
+            current = Path.Combine(current, segment);
+            if (!Directory.Exists(current))
+            {
+                return normalizedRoot;
+            }
+
+            try
+            {
+                var info = new DirectoryInfo(current);
+                if ((info.Attributes & FileAttributes.ReparsePoint) != 0 || info.LinkTarget is not null)
+                {
+                    var target = Directory.ResolveLinkTarget(current, returnFinalTarget: true);
+                    if (target is not null)
+                    {
+                        current = TrimTrailingSeparators(Path.GetFullPath(target.FullName));
+                    }
+                }
+            }
+            catch
+            {
+                return normalizedRoot;
+            }
+        }
+
+        return TrimTrailingSeparators(Path.GetFullPath(current));
+    }
+
+    private static bool TryGetReparsePointAttributes(string path, out FileAttributes attributes)
+    {
+        attributes = default;
         try
         {
-            var target = Directory.ResolveLinkTarget(normalizedRoot, returnFinalTarget: true);
-            if (target is not null)
+            var attrs = File.GetAttributes(path);
+            if ((attrs & FileAttributes.ReparsePoint) != 0)
             {
-                return TrimTrailingSeparators(Path.GetFullPath(target.FullName));
+                attributes = attrs;
+                return true;
             }
         }
         catch
         {
-            // Fall back to normalizedRoot if link resolution fails.
+            // Ignore missing entries or inaccessible attributes here.
         }
 
-        return normalizedRoot;
+        return false;
     }
 
     private static bool HasEscapingSymlink(
@@ -178,17 +263,19 @@ public static class PathGuard
 
             var isDir = Directory.Exists(current);
             var isFile = !isDir && File.Exists(current);
-            if (!isDir && !isFile)
+            var isReparse = TryGetReparsePointAttributes(current, out var reparseAttrs);
+            if (!isDir && !isFile && !isReparse)
             {
                 break;
             }
 
             try
             {
-                FileSystemInfo info = isDir ? new DirectoryInfo(current) : new FileInfo(current);
-                if ((info.Attributes & FileAttributes.ReparsePoint) != 0 || info.LinkTarget is not null)
+                var treatAsDirectory = isDir || (isReparse && (reparseAttrs & FileAttributes.Directory) != 0);
+                FileSystemInfo info = treatAsDirectory ? new DirectoryInfo(current) : new FileInfo(current);
+                if (isReparse || (info.Attributes & FileAttributes.ReparsePoint) != 0 || info.LinkTarget is not null)
                 {
-                    FileSystemInfo? finalTarget = isDir
+                    FileSystemInfo? finalTarget = treatAsDirectory
                         ? Directory.ResolveLinkTarget(current, returnFinalTarget: true)
                         : File.ResolveLinkTarget(current, returnFinalTarget: true);
 
