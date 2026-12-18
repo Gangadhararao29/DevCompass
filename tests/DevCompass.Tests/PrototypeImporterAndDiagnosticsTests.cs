@@ -62,7 +62,12 @@ public sealed class PrototypeImporterAndDiagnosticsTests : IAsyncLifetime
                   "sqlServer": "PRODSQL01",
                   "database": "SampleDb",
                   "supportOwner": "Ops Team",
-                  "password": "should-not-be-imported"
+                  "password": "should-not-be-imported",
+                  "access_token": "tok-abc",
+                  "refreshToken": "ref-xyz",
+                  "client_secret": "sec-123",
+                  "connectionString": "Server=x;Password=y;",
+                  "private_key": "pem-key"
                 },
                 "dev": {
                   "url": "https://dev.example.com/sample",
@@ -87,6 +92,11 @@ public sealed class PrototypeImporterAndDiagnosticsTests : IAsyncLifetime
         Assert.Empty(errors);
         Assert.NotNull(converted);
         Assert.Contains(warnings, w => w.Contains("Skipped secret-named field 'password'", StringComparison.Ordinal));
+        Assert.Contains(warnings, w => w.Contains("Skipped secret-named field 'access_token'", StringComparison.Ordinal));
+        Assert.Contains(warnings, w => w.Contains("Skipped secret-named field 'refreshToken'", StringComparison.Ordinal));
+        Assert.Contains(warnings, w => w.Contains("Skipped secret-named field 'client_secret'", StringComparison.Ordinal));
+        Assert.Contains(warnings, w => w.Contains("Skipped secret-named field 'connectionString'", StringComparison.Ordinal));
+        Assert.Contains(warnings, w => w.Contains("Skipped secret-named field 'private_key'", StringComparison.Ordinal));
 
         var app = Assert.Single(converted.Applications);
         Assert.Equal("sample-app", app.Name);
@@ -106,6 +116,11 @@ public sealed class PrototypeImporterAndDiagnosticsTests : IAsyncLifetime
         var prodOther = Assert.Single(app.Environments[1].Resources, r => r.Kind == "other");
         Assert.Equal("Ops Team", prodOther.Fields["supportOwner"]);
         Assert.False(prodOther.Fields.ContainsKey("password"));
+        Assert.False(prodOther.Fields.ContainsKey("access_token"));
+        Assert.False(prodOther.Fields.ContainsKey("refreshToken"));
+        Assert.False(prodOther.Fields.ContainsKey("client_secret"));
+        Assert.False(prodOther.Fields.ContainsKey("connectionString"));
+        Assert.False(prodOther.Fields.ContainsKey("private_key"));
     }
 
     [Fact]

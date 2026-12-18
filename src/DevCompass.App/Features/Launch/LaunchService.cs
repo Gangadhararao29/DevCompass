@@ -29,7 +29,11 @@ public sealed record LaunchActionRequest(
 public sealed record LaunchActionResult(
     bool Launched,
     string Message,
-    string? ServerNameToCopy = null);
+    string? ServerNameToCopy = null,
+    bool RemoteConnectionEstablished = false,
+    bool RequiresManualCompletion = false,
+    string? TargetHost = null,
+    string? NextSteps = null);
 
 public sealed class ActionValidationException : Exception
 {
@@ -413,23 +417,78 @@ public sealed class LaunchService
                 requiresProductionConfirmation: true);
         }
 
+        var host = resource.Fields.GetValueOrDefault("host")?.Trim();
+        if (string.IsNullOrWhiteSpace(host) || host.Any(char.IsWhiteSpace))
+        {
+            throw new ActionValidationException(
+                $"Server resource '{resource.Label}' does not have a valid host name for IIS connection.");
+        }
+
+        var port = resource.Fields.GetValueOrDefault("port")?.Trim();
+        if (!string.IsNullOrWhiteSpace(port) && (!int.TryParse(port, out var portNum) || portNum is < 1 or > 65535))
+        {
+            throw new ActionValidationException(
+                $"Server resource '{resource.Label}' has an invalid IIS management port '{port}'.");
+        }
+
         var iis = await _toolDetector.DetectSingleAsync("iisManager", state, ct).ConfigureAwait(false);
         if (!iis.Available || string.IsNullOrEmpty(iis.ResolvedPath))
         {
+            var note = string.IsNullOrWhiteSpace(iis.Note)
+                ? "IIS Manager (InetMgr.exe) is not installed."
+                : iis.Note;
             throw new ActionValidationException(
-                iis.Note ?? "IIS Manager (InetMgr.exe) is not installed. Use Remote Desktop as fallback.");
+                $"{note} Install IIS Management Console or use Remote Desktop as fallback.");
         }
 
+        // InetMgr.exe does not accept a remote server hostname on the command line (only /mmc and /reset),
+        // so launch IIS Manager locally and guide the user through Connect to a Server.
         var psi = new ProcessStartInfo(iis.ResolvedPath) { UseShellExecute = false };
         _processStarter.Start(psi);
 
-        var host = resource.Fields.GetValueOrDefault("host")?.Trim();
+        var siteName = resource.Fields.GetValueOrDefault("siteName")?.Trim();
+        var siteHint = string.IsNullOrWhiteSpace(siteName) ? string.Empty : $", then select site '{siteName}'";
+        var isLocalHost = IsLocalHostName(host);
+
+        if (isLocalHost)
+        {
+            var localNextSteps = string.IsNullOrWhiteSpace(siteName)
+                ? "Expand the local server node in the Connections pane."
+                : $"Expand the local server node in the Connections pane and select site '{siteName}'.";
+
+            return new LaunchActionResult(
+                Launched: true,
+                Message: $"Opened local IIS Manager for '{host}'. Automatic site selection is not supported by InetMgr.exe.",
+                ServerNameToCopy: host,
+                RemoteConnectionEstablished: false,
+                RequiresManualCompletion: !string.IsNullOrWhiteSpace(siteName),
+                TargetHost: host,
+                NextSteps: localNextSteps);
+        }
+
+        var portHint = string.IsNullOrWhiteSpace(port) ? " (default WMSVC port 8172)" : $" (WMSVC port {port})";
+        var nextSteps =
+            $"In IIS Manager: 1) Choose File -> Connect to a Server... (or Connections -> Connect to a Server). " +
+            $"2) Enter server name '{host}'{portHint}{siteHint} and complete authentication. " +
+            $"If 'Connect to a Server' is unavailable locally, install 'IIS Manager for Remote Administration' or use Remote Desktop.";
+
         return new LaunchActionResult(
-            true,
-            string.IsNullOrWhiteSpace(host)
-                ? "Launched IIS Manager."
-                : $"Launched IIS Manager. Server name '{host}' is ready to paste.",
-            ServerNameToCopy: string.IsNullOrWhiteSpace(host) ? null : host);
+            Launched: true,
+            Message: $"Opened local IIS Manager. Automatic remote connection is not supported by InetMgr.exe — finish connecting to '{host}' manually.",
+            ServerNameToCopy: host,
+            RemoteConnectionEstablished: false,
+            RequiresManualCompletion: true,
+            TargetHost: host,
+            NextSteps: nextSteps);
+    }
+
+    private static bool IsLocalHostName(string host)
+    {
+        return host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
+               host.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
+               host.Equals("::1", StringComparison.OrdinalIgnoreCase) ||
+               host.Equals(".", StringComparison.OrdinalIgnoreCase) ||
+               host.Equals(Environment.MachineName, StringComparison.OrdinalIgnoreCase);
     }
 
     public static string ResolveRepositoryPath(RepositoryRecord repo, UserState state)

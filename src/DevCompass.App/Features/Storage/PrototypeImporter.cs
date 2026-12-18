@@ -9,11 +9,6 @@ public static class PrototypeImporter
         "url", "iisServer", "sqlServer", "database"
     };
 
-    private static readonly HashSet<string> ForbiddenSecretFieldNames = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "password", "pwd", "pass", "secret", "token", "apikey", "api_key", "clientsecret"
-    };
-
     public static bool TryConvertPrototypeAppsJson(
         string rawJson,
         out AppConfig? convertedConfig,
@@ -218,9 +213,14 @@ public static class PrototypeImporter
                         foreach (var kvp in rawFields)
                         {
                             if (KnownEnvironmentFields.Contains(kvp.Key)) continue;
-                            if (ForbiddenSecretFieldNames.Contains(kvp.Key))
+                            if (ConfigValidator.IsSecretFieldName(kvp.Key))
                             {
                                 warnings.Add($"Skipped secret-named field '{kvp.Key}' in '{appName}' ({envName}).");
+                                continue;
+                            }
+                            if (ConfigValidator.HasSecretLikeValue(kvp.Value, out _))
+                            {
+                                warnings.Add($"Skipped secret-bearing value in field '{kvp.Key}' in '{appName}' ({envName}).");
                                 continue;
                             }
                             otherFields[kvp.Key] = kvp.Value;

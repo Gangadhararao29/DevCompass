@@ -39,7 +39,7 @@ const router = useRouter();
 
 const sidebarFilter = ref('');
 const copiedKey = ref<string | null>(null);
-const actionMessage = ref<{ type: 'success' | 'danger'; text: string } | null>(null);
+const actionMessage = ref<{ type: 'success' | 'info' | 'danger'; text: string; details?: string | null } | null>(null);
 
 // Root folder quick-setup on first launch
 const masterFolderPath = ref('');
@@ -144,14 +144,26 @@ async function runAction(action: string, payload: LaunchActionRequest): Promise<
     }
 
     if (response.result) {
+      let copiedHost = false;
       if (response.result.serverNameToCopy) {
         try {
           await navigator.clipboard.writeText(response.result.serverNameToCopy);
+          copiedHost = true;
         } catch {
           // Clipboard permission optional.
         }
       }
-      actionMessage.value = { type: 'success', text: response.result.message };
+      const alertType = response.result.requiresManualCompletion ? 'info' : 'success';
+      const copyNote = response.result.serverNameToCopy
+        ? copiedHost
+          ? ` Copied '${response.result.serverNameToCopy}' to clipboard.`
+          : ` Copy '${response.result.serverNameToCopy}' manually if needed.`
+        : '';
+      actionMessage.value = {
+        type: alertType,
+        text: `${response.result.message}${copyNote}`,
+        details: response.result.nextSteps ?? null
+      };
     }
   } catch (err) {
     actionMessage.value = { type: 'danger', text: formatError(err, 'Launch action failed.') };
@@ -399,8 +411,11 @@ function formatIdeName(ide: string): string {
       </div>
     </div>
 
-    <div v-if="actionMessage" class="alert d-flex justify-content-between align-items-center gap-2" :class="`alert-${actionMessage.type}`" role="status">
-      <span>{{ actionMessage.text }}</span>
+    <div v-if="actionMessage" class="alert d-flex justify-content-between align-items-start gap-2" :class="`alert-${actionMessage.type}`" role="status">
+      <div>
+        <div>{{ actionMessage.text }}</div>
+        <div v-if="actionMessage.details" class="small mt-1">{{ actionMessage.details }}</div>
+      </div>
       <button type="button" class="btn-close" aria-label="Dismiss message" @click="actionMessage = null" />
     </div>
 
@@ -896,7 +911,7 @@ function formatIdeName(ide: string): string {
 
                           <div class="d-flex flex-wrap gap-1">
                             <button
-                              v-if="proj.kind === 'solution' || proj.kind === 'dotnetFrameworkMvc' || proj.kind === 'dotnetProject'"
+                              v-if="proj.kind === 'solution' || proj.kind === 'dotnetFrameworkMvc' || proj.kind === 'dotnetFramework' || proj.kind === 'dotnetLibrary' || proj.kind === 'dotnetTest' || proj.kind === 'dotnetProject'"
                               type="button"
                               class="btn btn-outline-primary btn-sm py-0 px-2"
                               @click="runAction('visualStudio', { applicationId: store.selectedApp.id, repositoryId: repo.id, projectPath: proj.filePath })"

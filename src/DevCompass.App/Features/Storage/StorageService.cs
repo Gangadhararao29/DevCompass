@@ -339,7 +339,8 @@ public sealed class StorageService : IDisposable
         try
         {
             var config = await RequireValidConfigAsync(cancellationToken).ConfigureAwait(false);
-            return JsonSerializer.Serialize(config, JsonOptions);
+            var sanitized = ConfigValidator.SanitizeConfigForExport(config);
+            return JsonSerializer.Serialize(sanitized, JsonOptions);
         }
         finally
         {
@@ -413,9 +414,14 @@ public sealed class StorageService : IDisposable
     private static List<string> ValidateRepositoryOverrides(UserState state, AppConfig config)
     {
         var errors = new List<string>();
-        var repoLookup = config.Applications
-            .SelectMany(app => app.Repositories.Select(repo => (App: app, Repo: repo)))
-            .ToDictionary(x => x.Repo.Id, x => x, StringComparer.OrdinalIgnoreCase);
+        var repoLookup = new Dictionary<string, (ApplicationRecord App, RepositoryRecord Repo)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var app in config.Applications)
+        {
+            foreach (var repo in app.Repositories)
+            {
+                repoLookup.TryAdd(repo.Id, (app, repo));
+            }
+        }
 
         var cleaned = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var kvp in state.LocalRepositoryPathOverrides)

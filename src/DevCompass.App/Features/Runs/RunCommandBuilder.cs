@@ -154,17 +154,18 @@ public sealed class RunCommandBuilder
             if (fullProj.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
             {
                 var xml = await File.ReadAllTextAsync(fullProj, cancellationToken).ConfigureAwait(false);
-                if (xml.Contains("System.Web.Mvc", StringComparison.OrdinalIgnoreCase) ||
-                    xml.Contains("Microsoft.AspNet.Mvc", StringComparison.OrdinalIgnoreCase))
+                var classified = ProjectDiscoveryService.ClassifyCsproj(Path.GetFileName(fullProj), fullProj, projDir, xml);
+                if (!classified.CanRun)
                 {
-                    throw new RunPreconditionException(
-                        "Legacy .NET Framework MVC projects cannot be started with dotnet run. Open the solution in Visual Studio and press F5.");
-                }
-
-                if (!xml.Contains("Microsoft.NET.Sdk.Web", StringComparison.OrdinalIgnoreCase))
-                {
-                    throw new RunPreconditionException(
-                        $"Project '{Path.GetFileName(fullProj)}' is not an ASP.NET Core web project.");
+                    var message = classified.Kind switch
+                    {
+                        "dotnetFrameworkMvc" => "Legacy .NET Framework MVC projects cannot be started with dotnet run. Open the solution in Visual Studio and press F5.",
+                        "dotnetFramework" => "Legacy .NET Framework projects cannot be started with dotnet run. Open the solution in Visual Studio and press F5.",
+                        "dotnetTest" => $"Test project '{Path.GetFileName(fullProj)}' cannot be started with normal Run actions. Run tests in Visual Studio or with 'dotnet test'.",
+                        "dotnetLibrary" => $"Class library '{Path.GetFileName(fullProj)}' is not a runnable .NET application.",
+                        _ => $"Project '{Path.GetFileName(fullProj)}' is not a runnable .NET application."
+                    };
+                    throw new RunPreconditionException(message);
                 }
 
                 label = Path.GetFileNameWithoutExtension(fullProj);
@@ -191,7 +192,7 @@ public sealed class RunCommandBuilder
             }
             else
             {
-                throw new RunPreconditionException("Only ASP.NET Core .csproj or package.json targets can be run.");
+                throw new RunPreconditionException("Only runnable .NET .csproj (ASP.NET Core, console, worker) or package.json targets can be run.");
             }
         }
         else

@@ -445,6 +445,17 @@ public sealed class ProjectRootContainmentAndMigrationTests : IDisposable
             application = createdNew
         });
         Assert.Equal(HttpStatusCode.BadRequest, clearRootResp.StatusCode);
+
+        // Updating a rootless legacy app with an invalid rootPath (e.g. relative or file) must fail.
+        var latestAfterClear = await client.GetFromJsonAsync<ConfigLoadResult>("/api/config");
+        var legacyAgain = latestAfterClear!.Config!.Applications.Single(a => a.Id == rootlessAppId);
+        legacyAgain.RootPath = someFile;
+        var invalidLegacyRootResp = await client.PutAsJsonAsync($"/api/applications/{rootlessAppId}", new
+        {
+            expectedRevision = latestAfterClear.Config.Revision,
+            application = legacyAgain
+        });
+        Assert.Equal(HttpStatusCode.BadRequest, invalidLegacyRootResp.StatusCode);
     }
 
     [Fact]

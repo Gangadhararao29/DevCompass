@@ -211,4 +211,88 @@ public sealed class ProjectDiscoveryTests : IDisposable
         Assert.Equal("Documentation", docFolder.Name);
         Assert.Equal("docs", docFolder.Kind);
     }
+
+    [Fact]
+    public async Task ScanDirectory_ClassifiesDotNetProjectsAccurately()
+    {
+        var projRoot = Directory.CreateDirectory(Path.Combine(_root, "DotNetMatrix")).FullName;
+
+        // 1. ASP.NET Core web app -> runnable
+        var webDir = Directory.CreateDirectory(Path.Combine(projRoot, "WebApp")).FullName;
+        await File.WriteAllTextAsync(Path.Combine(webDir, "WebApp.csproj"),
+            """<Project Sdk="Microsoft.NET.Sdk.Web"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>""");
+
+        // 2. Worker service -> runnable
+        var workerDir = Directory.CreateDirectory(Path.Combine(projRoot, "WorkerSvc")).FullName;
+        await File.WriteAllTextAsync(Path.Combine(workerDir, "WorkerSvc.csproj"),
+            """<Project Sdk="Microsoft.NET.Sdk.Worker"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>""");
+
+        // 3. Console app -> runnable
+        var consoleDir = Directory.CreateDirectory(Path.Combine(projRoot, "ConsoleCli")).FullName;
+        await File.WriteAllTextAsync(Path.Combine(consoleDir, "ConsoleCli.csproj"),
+            """<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>""");
+
+        // 4. Class library -> NOT runnable
+        var libDir = Directory.CreateDirectory(Path.Combine(projRoot, "SharedLib")).FullName;
+        await File.WriteAllTextAsync(Path.Combine(libDir, "SharedLib.csproj"),
+            """<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>""");
+
+        // 5. Test project (even with OutputType Exe) -> NOT runnable
+        var testDir = Directory.CreateDirectory(Path.Combine(projRoot, "UnitTests")).FullName;
+        await File.WriteAllTextAsync(Path.Combine(testDir, "UnitTests.csproj"),
+            """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <OutputType>Exe</OutputType>
+                <TargetFramework>net10.0</TargetFramework>
+                <IsTestProject>true</IsTestProject>
+              </PropertyGroup>
+              <ItemGroup>
+                <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.0.0" />
+                <PackageReference Include="xunit" Version="2.9.3" />
+              </ItemGroup>
+            </Project>
+            """);
+
+        // 6. Legacy .NET Framework console/non-MVC -> NOT runnable
+        var legacyDir = Directory.CreateDirectory(Path.Combine(projRoot, "LegacyNetFx")).FullName;
+        await File.WriteAllTextAsync(Path.Combine(legacyDir, "LegacyNetFx.csproj"),
+            """
+            <Project ToolsVersion="15.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+              <PropertyGroup>
+                <OutputType>Exe</OutputType>
+                <TargetFrameworkVersion>v4.8</TargetFrameworkVersion>
+              </PropertyGroup>
+            </Project>
+            """);
+
+        // 7. Legacy .NET Framework MVC -> NOT runnable
+        var legacyMvcDir = Directory.CreateDirectory(Path.Combine(projRoot, "LegacyMvc")).FullName;
+        await File.WriteAllTextAsync(Path.Combine(legacyMvcDir, "LegacyMvc.csproj"),
+            """
+            <Project ToolsVersion="15.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+              <ItemGroup><Reference Include="System.Web.Mvc, Version=5.2.9.0" /></ItemGroup>
+            </Project>
+            """);
+
+        var service = new ProjectDiscoveryService(new ToolDetector());
+        var scan = await service.ScanDirectoryAsync(projRoot, new UserState());
+
+        Assert.Contains(scan.Projects, p => p.Name == "WebApp.csproj" && p.Kind == "aspnetCore" && p.CanRun);
+        Assert.Contains(scan.Projects, p => p.Name == "WorkerSvc.csproj" && p.Kind == "dotnetWorker" && p.CanRun);
+        Assert.Contains(scan.Projects, p => p.Name == "ConsoleCli.csproj" && p.Kind == "dotnetConsole" && p.CanRun);
+        Assert.Contains(scan.Projects, p => p.Name == "SharedLib.csproj" && p.Kind == "dotnetLibrary" && !p.CanRun);
+        Assert.Contains(scan.Projects, p => p.Name == "UnitTests.csproj" && p.Kind == "dotnetTest" && !p.CanRun);
+        Assert.Contains(scan.Projects, p => p.Name == "LegacyNetFx.csproj" && p.Kind == "dotnetFramework" && !p.CanRun);
+        Assert.Contains(scan.Projects, p => p.Name == "LegacyMvc.csproj" && p.Kind == "dotnetFrameworkMvc" && !p.CanRun);
+
+        // Sole worker repo infers "worker" type
+        var workerRepoRoot = Directory.CreateDirectory(Path.Combine(_root, "WorkerOnlyRepo")).FullName;
+        Directory.CreateDirectory(Path.Combine(workerRepoRoot, ".git"));
+        await File.WriteAllTextAsync(Path.Combine(workerRepoRoot, "Worker.csproj"),
+            """<Project Sdk="Microsoft.NET.Sdk.Worker"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>""");
+        var discovery = await service.DiscoverProjectAsync(workerRepoRoot);
+        var workerRepo = Assert.Single(discovery.Repositories);
+        Assert.Equal("worker", workerRepo.SuggestedType);
+    }
 }

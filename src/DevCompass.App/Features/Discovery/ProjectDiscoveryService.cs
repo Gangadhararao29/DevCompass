@@ -1,5 +1,7 @@
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Xml;
+using System.Xml.Linq;
 using DevCompass.App.Features.Launch;
 using DevCompass.App.Features.Storage;
 
@@ -122,7 +124,9 @@ public sealed partial class ProjectDiscoveryService
         var scan = await ScanDirectoryAsync(masterFolderPath, state, cancellationToken).ConfigureAwait(false);
 
         var backendProj = scan.Projects.FirstOrDefault(p => p.Kind is "solution")
-            ?? scan.Projects.FirstOrDefault(p => p.Kind is "aspnetCore" or "aspnetCoreMvc" or "dotnetFrameworkMvc" or "dotnetProject");
+            ?? scan.Projects.FirstOrDefault(p => p.Kind is
+                "aspnetCore" or "aspnetCoreMvc" or "dotnetWorker" or "dotnetConsole" or
+                "dotnetFrameworkMvc" or "dotnetFramework" or "dotnetLibrary" or "dotnetTest" or "dotnetProject");
 
         var frontendProj = scan.Projects.FirstOrDefault(p => p.Kind is "packageJson");
         var sqlProj = scan.Projects.FirstOrDefault(p => p.Kind is "sqlProject");
@@ -448,10 +452,11 @@ public sealed partial class ProjectDiscoveryService
 
         var hasFrontend = projects.Any(p => p.Kind is "packageJson");
         var hasWebApi = projects.Any(p => p.Kind is "aspnetCore" or "aspnetCoreMvc" or "dotnetFrameworkMvc");
+        var hasWorker = projects.Any(p => p.Kind is "dotnetWorker");
         var hasSql = projects.Any(p => p.Kind is "sqlProject");
-        var hasOtherDotnet = projects.Any(p => p.Kind is "solution" or "dotnetProject");
+        var hasOtherDotnet = projects.Any(p => p.Kind is "solution" or "dotnetConsole" or "dotnetLibrary" or "dotnetTest" or "dotnetFramework" or "dotnetProject");
 
-        var categoryCount = (hasFrontend ? 1 : 0) + (hasWebApi || hasOtherDotnet ? 1 : 0) + (hasSql ? 1 : 0);
+        var categoryCount = (hasFrontend ? 1 : 0) + (hasWebApi || hasWorker || hasOtherDotnet ? 1 : 0) + (hasSql ? 1 : 0);
         if (categoryCount > 1)
         {
             // Monorepo / single repository with multiple layers: do not force an artificial UI/API/DB role.
@@ -461,12 +466,15 @@ public sealed partial class ProjectDiscoveryService
         if (hasFrontend) return "ui";
         if (hasSql) return "database";
         if (hasWebApi) return "api";
+        if (hasWorker && !hasOtherDotnet) return "worker";
         return string.Empty;
     }
 
     private static string InferSuggestedIde(IReadOnlyList<DiscoveredProject> projects)
     {
-        if (projects.Any(p => p.Kind is "solution" or "aspnetCore" or "aspnetCoreMvc" or "dotnetFrameworkMvc" or "dotnetProject"))
+        if (projects.Any(p => p.Kind is
+            "solution" or "aspnetCore" or "aspnetCoreMvc" or "dotnetWorker" or "dotnetConsole" or
+            "dotnetLibrary" or "dotnetTest" or "dotnetFrameworkMvc" or "dotnetFramework" or "dotnetProject"))
         {
             return "visualStudio";
         }
@@ -645,27 +653,140 @@ public sealed partial class ProjectDiscoveryService
             return new DiscoveredProject("dotnetProject", file.Name, file.FullName, dir, null, [], false, "Could not read project file.");
         }
 
-        if (raw.Contains("Microsoft.NET.Sdk.Web", StringComparison.OrdinalIgnoreCase))
+        return ClassifyCsproj(file.Name, file.FullName, dir, raw);
+    }
+
+    internal static DiscoveredProject ClassifyCsproj(string fileName, string filePath, string dir, string raw)
+    {
+        if (TryParseXmlProperties(raw, out var sdkNames, out var outputTypes, out var targetFrameworks, out var hasTargetFrameworkVersion, out var isTestProjectFlag, out var packageIncludes, out var referenceIncludes, out var importProjects))
         {
-            var isMvc = Directory.Exists(Path.Combine(dir, "Views"));
+            var isLegacyMvc = referenceIncludes.Any(r =>
+                                  r.Equals("System.Web.Mvc", StringComparison.OrdinalIgnoreCase) ||
+                                  r.Equals("Microsoft.AspNet.Mvc", StringComparison.OrdinalIgnoreCase)) ||
+                              packageIncludes.Any(p => p.Equals("Microsoft.AspNet.Mvc", StringComparison.OrdinalIgnoreCase));
+
+            if (isLegacyMvc)
+            {
+                return new DiscoveredProject(
+                    Kind: "dotnetFrameworkMvc",
+                    Name: fileName,
+                    FilePath: filePath,
+                    DirectoryPath: dir,
+                    PackageManager: null,
+                    Scripts: [],
+                    CanRun: false,
+                    Note: "Legacy .NET Framework MVC — open in Visual Studio and press F5.");
+            }
+
+            var isTestProject = isTestProjectFlag ||
+                                sdkNames.Any(s => StartsWithSdk(s, "MSTest.Sdk")) ||
+                                packageIncludes.Any(IsTestPackageName) ||
+                                referenceIncludes.Any(IsTestPackageName);
+
+            if (isTestProject)
+            {
+                return new DiscoveredProject(
+                    Kind: "dotnetTest",
+                    Name: fileName,
+                    FilePath: filePath,
+                    DirectoryPath: dir,
+                    PackageManager: null,
+                    Scripts: [],
+                    CanRun: false,
+                    Note: "Test project (run via Visual Studio Test Explorer or dotnet test).");
+            }
+
+            var isLegacyFramework = hasTargetFrameworkVersion ||
+                                    importProjects.Any(p => p.Contains("Microsoft.CSharp.targets", StringComparison.OrdinalIgnoreCase) ||
+                                                            p.Contains("Microsoft.WebApplication.targets", StringComparison.OrdinalIgnoreCase)) ||
+                                    (targetFrameworks.Count > 0 && targetFrameworks.All(IsLegacyNetFrameworkMoniker));
+
+            if (isLegacyFramework)
+            {
+                return new DiscoveredProject(
+                    Kind: "dotnetFramework",
+                    Name: fileName,
+                    FilePath: filePath,
+                    DirectoryPath: dir,
+                    PackageManager: null,
+                    Scripts: [],
+                    CanRun: false,
+                    Note: "Legacy .NET Framework project — open in Visual Studio and press F5.");
+            }
+
+            if (sdkNames.Any(s => StartsWithSdk(s, "Microsoft.NET.Sdk.Web")))
+            {
+                var isMvc = !string.IsNullOrEmpty(dir) && Directory.Exists(Path.Combine(dir, "Views"));
+                return new DiscoveredProject(
+                    Kind: isMvc ? "aspnetCoreMvc" : "aspnetCore",
+                    Name: fileName,
+                    FilePath: filePath,
+                    DirectoryPath: dir,
+                    PackageManager: null,
+                    Scripts: [],
+                    CanRun: true,
+                    Note: isMvc ? "ASP.NET Core MVC" : "ASP.NET Core");
+            }
+
+            if (sdkNames.Any(s => StartsWithSdk(s, "Microsoft.NET.Sdk.Worker")))
+            {
+                return new DiscoveredProject(
+                    Kind: "dotnetWorker",
+                    Name: fileName,
+                    FilePath: filePath,
+                    DirectoryPath: dir,
+                    PackageManager: null,
+                    Scripts: [],
+                    CanRun: true,
+                    Note: ".NET Worker Service");
+            }
+
+            if (outputTypes.Any(o => o.Equals("Exe", StringComparison.OrdinalIgnoreCase)))
+            {
+                return new DiscoveredProject(
+                    Kind: "dotnetConsole",
+                    Name: fileName,
+                    FilePath: filePath,
+                    DirectoryPath: dir,
+                    PackageManager: null,
+                    Scripts: [],
+                    CanRun: true,
+                    Note: ".NET Console application");
+            }
+
+            if (sdkNames.Any(s => StartsWithSdk(s, "Microsoft.NET.Sdk")) &&
+                (outputTypes.Count == 0 || outputTypes.Any(o => o.Equals("Library", StringComparison.OrdinalIgnoreCase))))
+            {
+                return new DiscoveredProject(
+                    Kind: "dotnetLibrary",
+                    Name: fileName,
+                    FilePath: filePath,
+                    DirectoryPath: dir,
+                    PackageManager: null,
+                    Scripts: [],
+                    CanRun: false,
+                    Note: "Class library (not directly runnable).");
+            }
+
             return new DiscoveredProject(
-                Kind: isMvc ? "aspnetCoreMvc" : "aspnetCore",
-                Name: file.Name,
-                FilePath: file.FullName,
+                Kind: "dotnetProject",
+                Name: fileName,
+                FilePath: filePath,
                 DirectoryPath: dir,
                 PackageManager: null,
                 Scripts: [],
-                CanRun: true,
-                Note: isMvc ? "ASP.NET Core MVC" : "ASP.NET Core");
+                CanRun: false,
+                Note: ".NET project (open in Visual Studio)");
         }
 
+        // Fallback string-based classification for malformed XML project files.
         if (raw.Contains("System.Web.Mvc", StringComparison.OrdinalIgnoreCase) ||
             raw.Contains("Microsoft.AspNet.Mvc", StringComparison.OrdinalIgnoreCase))
         {
             return new DiscoveredProject(
                 Kind: "dotnetFrameworkMvc",
-                Name: file.Name,
-                FilePath: file.FullName,
+                Name: fileName,
+                FilePath: filePath,
                 DirectoryPath: dir,
                 PackageManager: null,
                 Scripts: [],
@@ -673,16 +794,206 @@ public sealed partial class ProjectDiscoveryService
                 Note: "Legacy .NET Framework MVC — open in Visual Studio and press F5.");
         }
 
+        if (raw.Contains("Microsoft.NET.Test.Sdk", StringComparison.OrdinalIgnoreCase))
+        {
+            return new DiscoveredProject(
+                Kind: "dotnetTest",
+                Name: fileName,
+                FilePath: filePath,
+                DirectoryPath: dir,
+                PackageManager: null,
+                Scripts: [],
+                CanRun: false,
+                Note: "Test project (run via Visual Studio Test Explorer or dotnet test).");
+        }
+
+        if (raw.Contains("Microsoft.NET.Sdk.Web", StringComparison.OrdinalIgnoreCase))
+        {
+            var isMvc = !string.IsNullOrEmpty(dir) && Directory.Exists(Path.Combine(dir, "Views"));
+            return new DiscoveredProject(
+                Kind: isMvc ? "aspnetCoreMvc" : "aspnetCore",
+                Name: fileName,
+                FilePath: filePath,
+                DirectoryPath: dir,
+                PackageManager: null,
+                Scripts: [],
+                CanRun: true,
+                Note: isMvc ? "ASP.NET Core MVC" : "ASP.NET Core");
+        }
+
+        if (raw.Contains("Microsoft.NET.Sdk.Worker", StringComparison.OrdinalIgnoreCase))
+        {
+            return new DiscoveredProject(
+                Kind: "dotnetWorker",
+                Name: fileName,
+                FilePath: filePath,
+                DirectoryPath: dir,
+                PackageManager: null,
+                Scripts: [],
+                CanRun: true,
+                Note: ".NET Worker Service");
+        }
+
         return new DiscoveredProject(
             Kind: "dotnetProject",
-            Name: file.Name,
-            FilePath: file.FullName,
+            Name: fileName,
+            FilePath: filePath,
             DirectoryPath: dir,
             PackageManager: null,
             Scripts: [],
             CanRun: false,
             Note: ".NET project (open in Visual Studio)");
     }
+
+    private static bool TryParseXmlProperties(
+        string raw,
+        out List<string> sdkNames,
+        out List<string> outputTypes,
+        out List<string> targetFrameworks,
+        out bool hasTargetFrameworkVersion,
+        out bool isTestProjectFlag,
+        out List<string> packageIncludes,
+        out List<string> referenceIncludes,
+        out List<string> importProjects)
+    {
+        sdkNames = [];
+        outputTypes = [];
+        targetFrameworks = [];
+        hasTargetFrameworkVersion = false;
+        isTestProjectFlag = false;
+        packageIncludes = [];
+        referenceIncludes = [];
+        importProjects = [];
+
+        try
+        {
+            var settings = new XmlReaderSettings
+            {
+                DtdProcessing = DtdProcessing.Prohibit,
+                XmlResolver = null
+            };
+            using var stringReader = new StringReader(raw);
+            using var xmlReader = XmlReader.Create(stringReader, settings);
+            var doc = XDocument.Load(xmlReader);
+            var root = doc.Root;
+            if (root is null)
+            {
+                return false;
+            }
+
+            var rootSdk = root.Attribute("Sdk")?.Value?.Trim();
+            if (!string.IsNullOrEmpty(rootSdk))
+            {
+                foreach (var part in rootSdk.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                {
+                    sdkNames.Add(part);
+                }
+            }
+
+            foreach (var el in root.Descendants())
+            {
+                var name = el.Name.LocalName;
+                if (name.Equals("Sdk", StringComparison.OrdinalIgnoreCase))
+                {
+                    var sdkAttr = el.Attribute("Name")?.Value?.Trim();
+                    if (!string.IsNullOrEmpty(sdkAttr))
+                    {
+                        sdkNames.Add(sdkAttr);
+                    }
+                }
+                else if (name.Equals("OutputType", StringComparison.OrdinalIgnoreCase))
+                {
+                    var val = el.Value.Trim();
+                    if (!string.IsNullOrEmpty(val))
+                    {
+                        outputTypes.Add(val);
+                    }
+                }
+                else if (name.Equals("TargetFramework", StringComparison.OrdinalIgnoreCase) ||
+                         name.Equals("TargetFrameworks", StringComparison.OrdinalIgnoreCase))
+                {
+                    foreach (var tfm in el.Value.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                    {
+                        targetFrameworks.Add(tfm);
+                    }
+                }
+                else if (name.Equals("TargetFrameworkVersion", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasTargetFrameworkVersion = true;
+                }
+                else if (name.Equals("IsTestProject", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (bool.TryParse(el.Value.Trim(), out var flag) && flag)
+                    {
+                        isTestProjectFlag = true;
+                    }
+                }
+                else if (name.Equals("PackageReference", StringComparison.OrdinalIgnoreCase))
+                {
+                    var inc = el.Attribute("Include")?.Value?.Trim();
+                    if (!string.IsNullOrEmpty(inc))
+                    {
+                        packageIncludes.Add(inc);
+                    }
+                }
+                else if (name.Equals("Reference", StringComparison.OrdinalIgnoreCase))
+                {
+                    var inc = el.Attribute("Include")?.Value?.Trim();
+                    if (!string.IsNullOrEmpty(inc))
+                    {
+                        var shortName = inc.Split(',')[0].Trim();
+                        if (!string.IsNullOrEmpty(shortName))
+                        {
+                            referenceIncludes.Add(shortName);
+                        }
+                    }
+                }
+                else if (name.Equals("Import", StringComparison.OrdinalIgnoreCase))
+                {
+                    var projAttr = el.Attribute("Project")?.Value?.Trim();
+                    if (!string.IsNullOrEmpty(projAttr))
+                    {
+                        importProjects.Add(projAttr);
+                    }
+                }
+            }
+
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool StartsWithSdk(string sdkValue, string expectedSdk)
+    {
+        var baseName = sdkValue.Split('/')[0].Trim();
+        return baseName.Equals(expectedSdk, StringComparison.OrdinalIgnoreCase) ||
+               baseName.StartsWith(expectedSdk + ".", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsTestPackageName(string packageName)
+    {
+        return packageName.Equals("Microsoft.NET.Test.Sdk", StringComparison.OrdinalIgnoreCase) ||
+               packageName.Equals("MSTest.TestFramework", StringComparison.OrdinalIgnoreCase) ||
+               packageName.Equals("MSTest.TestAdapter", StringComparison.OrdinalIgnoreCase) ||
+               packageName.Equals("MSTest", StringComparison.OrdinalIgnoreCase) ||
+               packageName.Equals("NUnit", StringComparison.OrdinalIgnoreCase) ||
+               packageName.Equals("NUnit3TestAdapter", StringComparison.OrdinalIgnoreCase) ||
+               packageName.Equals("xunit", StringComparison.OrdinalIgnoreCase) ||
+               packageName.Equals("xunit.core", StringComparison.OrdinalIgnoreCase) ||
+               packageName.Equals("xunit.v3", StringComparison.OrdinalIgnoreCase) ||
+               packageName.Equals("TUnit", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsLegacyNetFrameworkMoniker(string tfm)
+    {
+        return LegacyNetFrameworkRegex().IsMatch(tfm.Trim());
+    }
+
+    [GeneratedRegex(@"^net[1-4]\d*$", RegexOptions.IgnoreCase)]
+    private static partial Regex LegacyNetFrameworkRegex();
 
     private static DiscoveredProject InspectPackageJson(FileInfo file, string rootPath)
     {

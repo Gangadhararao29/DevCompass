@@ -27,10 +27,44 @@ public sealed record RunSummary(
 public sealed class RunManager : IRunTracker, IDisposable
 {
     public const int MaxBufferedLines = 5000;
+    public const int DefaultMaxRetainedCompletedRuns = 25;
+    public const int DefaultSubscriberChannelCapacity = 512;
 
     private readonly ConcurrentDictionary<string, ManagedRun> _runs = new(StringComparer.Ordinal);
+    private readonly object _pruneLock = new();
+    private readonly int _maxRetainedCompletedRuns;
+    private readonly int _subscriberChannelCapacity;
+    private long _runCreationCounter;
+
+    public RunManager()
+        : this(DefaultMaxRetainedCompletedRuns, DefaultSubscriberChannelCapacity)
+    {
+    }
+
+    internal RunManager(int maxRetainedCompletedRuns, int subscriberChannelCapacity = DefaultSubscriberChannelCapacity)
+    {
+        if (maxRetainedCompletedRuns < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxRetainedCompletedRuns));
+        }
+
+        if (subscriberChannelCapacity < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(subscriberChannelCapacity));
+        }
+
+        _maxRetainedCompletedRuns = maxRetainedCompletedRuns;
+        _subscriberChannelCapacity = subscriberChannelCapacity;
+    }
 
     public int ActiveRunCount => _runs.Values.Count(r => r.IsRunning);
+
+    internal int RetainedRunCount => _runs.Count;
+
+    internal int SubscriberChannelCapacity => _subscriberChannelCapacity;
+
+    internal bool AreHandlesDisposed(string runId) =>
+        _runs.TryGetValue(runId, out var run) && run.AreHandlesDisposed;
 
     public IReadOnlyList<RunSummary> ListRuns()
     {
@@ -92,7 +126,15 @@ public sealed class RunManager : IRunTracker, IDisposable
             EnableRaisingEvents = true
         };
 
-        var managed = new ManagedRun(runId, command, process, job);
+        var creationOrder = Interlocked.Increment(ref _runCreationCounter);
+        var managed = new ManagedRun(
+            runId,
+            creationOrder,
+            command,
+            process,
+            job,
+            _subscriberChannelCapacity,
+            PruneCompletedRuns);
         _runs[runId] = managed;
 
         try
@@ -141,7 +183,7 @@ public sealed class RunManager : IRunTracker, IDisposable
         response.Headers.CacheControl = "no-store";
         response.Headers["X-Accel-Buffering"] = "no";
 
-        var (snapshot, subscriber) = run.Subscribe();
+        var (snapshot, subscriber, wasRunning) = run.Subscribe();
         try
         {
             long lastSeq = 0;
@@ -154,7 +196,7 @@ public sealed class RunManager : IRunTracker, IDisposable
             await WriteSseEventAsync(response, "status", run.ToSummary(), cancellationToken).ConfigureAwait(false);
             await response.Body.FlushAsync(cancellationToken).ConfigureAwait(false);
 
-            if (!run.IsRunning)
+            if (!wasRunning)
             {
                 return true;
             }
@@ -201,6 +243,38 @@ public sealed class RunManager : IRunTracker, IDisposable
         await response.WriteAsync($"event: {eventName}\ndata: {json}\n\n", cancellationToken).ConfigureAwait(false);
     }
 
+    internal (IReadOnlyList<RunOutputLine> Snapshot, ChannelReader<StreamEvent> Reader, Action Unsubscribe)? SubscribeForTesting(string runId)
+    {
+        if (!_runs.TryGetValue(runId, out var run))
+        {
+            return null;
+        }
+
+        var (snapshot, subscriber, _) = run.Subscribe();
+        return (snapshot, subscriber.Reader, () => run.Unsubscribe(subscriber));
+    }
+
+    internal void PruneCompletedRuns()
+    {
+        lock (_pruneLock)
+        {
+            var completedToEvict = _runs
+                .Where(kvp => !kvp.Value.IsRunning)
+                .OrderByDescending(kvp => kvp.Value.EndedAtUtc ?? kvp.Value.StartedAtUtc)
+                .ThenByDescending(kvp => kvp.Value.CreationOrder)
+                .Skip(_maxRetainedCompletedRuns)
+                .ToList();
+
+            foreach (var kvp in completedToEvict)
+            {
+                if (_runs.TryRemove(kvp.Key, out var evicted))
+                {
+                    evicted.Dispose();
+                }
+            }
+        }
+    }
+
     public void Dispose()
     {
         foreach (var run in _runs.Values)
@@ -210,7 +284,7 @@ public sealed class RunManager : IRunTracker, IDisposable
         _runs.Clear();
     }
 
-    private sealed record StreamEvent(RunOutputLine? Line, RunSummary? Summary);
+    internal sealed record StreamEvent(RunOutputLine? Line, RunSummary? Summary);
 
     private sealed class ManagedRun : IDisposable
     {
@@ -218,17 +292,38 @@ public sealed class RunManager : IRunTracker, IDisposable
         private readonly ResolvedRunCommand _command;
         private readonly Process _process;
         private readonly WindowsJobObject _job;
+        private readonly int _subscriberChannelCapacity;
+        private readonly Action _onCompleted;
         private readonly object _sync = new();
         private readonly Queue<RunOutputLine> _buffer = new();
         private readonly List<Channel<StreamEvent>> _subscribers = [];
+        private readonly TaskCompletionSource _stdoutEof = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _stderrEof = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         private long _nextSequence;
         private bool _stopRequested;
+        private bool _stopInProgress;
+        private bool _finalized;
+        private bool _handlesDisposed;
+        private int _disposed;
         private string _status = "running";
         private int? _exitCode;
         private DateTimeOffset? _endedAtUtc;
 
+        public long CreationOrder { get; }
+
         public DateTimeOffset StartedAtUtc { get; } = DateTimeOffset.UtcNow;
+
+        public DateTimeOffset? EndedAtUtc
+        {
+            get
+            {
+                lock (_sync)
+                {
+                    return _endedAtUtc;
+                }
+            }
+        }
 
         public bool IsRunning
         {
@@ -241,12 +336,33 @@ public sealed class RunManager : IRunTracker, IDisposable
             }
         }
 
-        public ManagedRun(string id, ResolvedRunCommand command, Process process, WindowsJobObject job)
+        public bool AreHandlesDisposed
+        {
+            get
+            {
+                lock (_sync)
+                {
+                    return _handlesDisposed;
+                }
+            }
+        }
+
+        public ManagedRun(
+            string id,
+            long creationOrder,
+            ResolvedRunCommand command,
+            Process process,
+            WindowsJobObject job,
+            int subscriberChannelCapacity,
+            Action onCompleted)
         {
             _id = id;
+            CreationOrder = creationOrder;
             _command = command;
             _process = process;
             _job = job;
+            _subscriberChannelCapacity = subscriberChannelCapacity;
+            _onCompleted = onCompleted;
         }
 
         public void Start()
@@ -254,10 +370,12 @@ public sealed class RunManager : IRunTracker, IDisposable
             _process.OutputDataReceived += (_, e) =>
             {
                 if (e.Data is not null) AppendLine("stdout", e.Data);
+                else _stdoutEof.TrySetResult();
             };
             _process.ErrorDataReceived += (_, e) =>
             {
                 if (e.Data is not null) AppendLine("stderr", e.Data);
+                else _stderrEof.TrySetResult();
             };
             _process.Exited += (_, _) => HandleProcessExited();
 
@@ -291,27 +409,55 @@ public sealed class RunManager : IRunTracker, IDisposable
                     return;
                 }
                 _stopRequested = true;
+                _stopInProgress = true;
             }
-
-            AppendLine("system", "Stopping process tree...");
-            _job.Terminate(1);
 
             try
             {
-                using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                waitCts.CancelAfter(TimeSpan.FromSeconds(5));
-                await _process.WaitForExitAsync(waitCts.Token).ConfigureAwait(false);
-            }
-            catch
-            {
-                // Best effort wait.
-            }
+                AppendLine("system", "Stopping process tree...");
+                _job.Terminate(1);
 
-            FinalizeState(forcedStop: true);
+                try
+                {
+                    using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    waitCts.CancelAfter(TimeSpan.FromSeconds(5));
+                    await _process.WaitForExitAsync(waitCts.Token).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Best effort wait.
+                }
+            }
+            finally
+            {
+                lock (_sync)
+                {
+                    _stopInProgress = false;
+                }
+
+                FinalizeState(forcedStop: true);
+                TryDisposeHandlesIfFinalized();
+            }
         }
 
         private void HandleProcessExited()
         {
+            _ = FinalizeAfterOutputFlushAsync();
+        }
+
+        private async Task FinalizeAfterOutputFlushAsync()
+        {
+            try
+            {
+                await Task.WhenAny(
+                    Task.WhenAll(_stdoutEof.Task, _stderrEof.Task),
+                    Task.Delay(150)).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Best effort flush of trailing stdout/stderr lines.
+            }
+
             FinalizeState(forcedStop: false);
         }
 
@@ -352,6 +498,7 @@ public sealed class RunManager : IRunTracker, IDisposable
                     _status = code == 0 ? "stopped" : "failed";
                 }
 
+                _finalized = true;
                 summary = ToSummaryLocked();
                 subs = [.. _subscribers];
             }
@@ -362,7 +509,8 @@ public sealed class RunManager : IRunTracker, IDisposable
                 ch.Writer.TryComplete();
             }
 
-            _job.Dispose();
+            TryDisposeHandlesIfFinalized();
+            _onCompleted();
         }
 
         private void AppendLine(string stream, string text)
@@ -388,17 +536,19 @@ public sealed class RunManager : IRunTracker, IDisposable
             }
         }
 
-        public (IReadOnlyList<RunOutputLine> Snapshot, Channel<StreamEvent> Subscriber) Subscribe()
+        public (IReadOnlyList<RunOutputLine> Snapshot, Channel<StreamEvent> Subscriber, bool WasRunning) Subscribe()
         {
-            var channel = Channel.CreateUnbounded<StreamEvent>(new UnboundedChannelOptions
+            var channel = Channel.CreateBounded<StreamEvent>(new BoundedChannelOptions(_subscriberChannelCapacity)
             {
                 SingleReader = true,
-                SingleWriter = false
+                SingleWriter = false,
+                FullMode = BoundedChannelFullMode.DropOldest
             });
 
             lock (_sync)
             {
-                if (_status == "running")
+                var isRunning = _status == "running";
+                if (isRunning)
                 {
                     _subscribers.Add(channel);
                 }
@@ -407,7 +557,7 @@ public sealed class RunManager : IRunTracker, IDisposable
                     channel.Writer.TryComplete();
                 }
 
-                return (_buffer.ToList(), channel);
+                return (_buffer.ToList(), channel, isRunning);
             }
         }
 
@@ -446,19 +596,65 @@ public sealed class RunManager : IRunTracker, IDisposable
                 LineCount: _buffer.Count);
         }
 
-        public void Dispose()
+        private void TryDisposeHandlesIfFinalized()
         {
-            try
+            bool shouldDispose;
+            lock (_sync)
             {
-                _job.Terminate(1);
-            }
-            catch
-            {
-                // Ignore cleanup failure.
+                shouldDispose = _finalized && !_stopInProgress && !_handlesDisposed;
+                if (shouldDispose)
+                {
+                    _handlesDisposed = true;
+                }
             }
 
-            _job.Dispose();
-            _process.Dispose();
+            if (shouldDispose)
+            {
+                DisposeProcessAndJobCore();
+            }
+        }
+
+        private void DisposeProcessAndJobCore()
+        {
+            if (!_stdoutEof.Task.IsCompleted)
+            {
+                try { _process.CancelOutputRead(); } catch { }
+            }
+            if (!_stderrEof.Task.IsCompleted)
+            {
+                try { _process.CancelErrorRead(); } catch { }
+            }
+            try { _job.Dispose(); } catch { }
+            try { _process.Dispose(); } catch { }
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            List<Channel<StreamEvent>> subs;
+            bool needHandleDispose;
+            lock (_sync)
+            {
+                subs = [.. _subscribers];
+                _subscribers.Clear();
+                needHandleDispose = !_handlesDisposed;
+                _handlesDisposed = true;
+            }
+
+            foreach (var ch in subs)
+            {
+                ch.Writer.TryComplete();
+            }
+
+            if (needHandleDispose)
+            {
+                try { _job.Terminate(1); } catch { }
+                DisposeProcessAndJobCore();
+            }
         }
     }
 }

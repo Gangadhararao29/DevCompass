@@ -10,6 +10,7 @@ import {
   createGuid,
   isCandidateInsideRoot,
   isSafeHttpUrl,
+  isWindowsAbsolutePath,
   resolvePathUnderRoot,
   RESOURCE_FIELD_TEMPLATES,
   type ApplicationRecord,
@@ -346,10 +347,49 @@ function changeResourceKind(res: ResourceRecord, nextKind: ResourceKind): void {
   }
 }
 
+function isSecretFieldName(rawKey: string): boolean {
+  const tokens = rawKey
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+  if (tokens.length === 0) return false;
+  const compact = tokens.join('');
+  const exact = new Set([
+    'password', 'passwd', 'pwd', 'pass', 'passphrase',
+    'secret', 'secrets', 'clientsecret', 'appsecret', 'webhooksecret', 'sharedsecret', 'signingsecret',
+    'token', 'accesstoken', 'refreshtoken', 'idtoken', 'authtoken', 'bearertoken', 'sastoken',
+    'pat', 'personalaccesstoken', 'oauthtoken', 'jwt', 'sessiontoken',
+    'apikey', 'xapikey', 'subscriptionkey', 'masterkey', 'secretkey', 'signingkey',
+    'encryptionkey', 'privatekey', 'sshkey', 'pgpkey', 'rsakey', 'clientkey', 'accesskey',
+    'connectionstring', 'connstring', 'connstr', 'dbconnectionstring', 'sqlconnectionstring',
+    'credential', 'credentials', 'clientcredentials'
+  ]);
+  if (exact.has(compact)) return true;
+  const single = new Set(['password', 'passwd', 'pwd', 'pass', 'passphrase', 'secret', 'secrets', 'token', 'tokens', 'credential', 'credentials', 'jwt', 'pat']);
+  if (tokens.some((t) => single.has(t))) return true;
+  const pairs = new Set([
+    'api_key', 'private_key', 'secret_key', 'signing_key', 'encryption_key', 'master_key',
+    'ssh_key', 'pgp_key', 'rsa_key', 'client_key', 'access_key', 'subscription_key', 'account_key',
+    'connection_string', 'conn_str', 'conn_string', 'client_secret', 'access_token', 'refresh_token',
+    'auth_token', 'bearer_token', 'sas_token', 'id_token', 'oauth_token'
+  ]);
+  for (let i = 0; i < tokens.length - 1; i++) {
+    if (pairs.has(`${tokens[i]}_${tokens[i + 1]}`)) return true;
+  }
+  return false;
+}
+
 function addCustomField(res: ResourceRecord): void {
   const key = (customFieldKey.value[res.id] ?? '').trim();
   const val = (customFieldVal.value[res.id] ?? '').trim();
   if (!key) return;
+  if (isSecretFieldName(key)) {
+    saveError.value = `Field '${key}' cannot be stored in DevCompass config.json because it looks like a secret or credential.`;
+    return;
+  }
+  saveError.value = null;
   res.fields[key] = val;
   customFieldKey.value[res.id] = '';
   customFieldVal.value[res.id] = '';
@@ -379,6 +419,8 @@ function validateForm(): string[] {
       errors.push(`Repository "${repoLabel}" must have a local folder path.`);
     } else if (root && !isCandidateInsideRoot(root, repo.localPath)) {
       errors.push(`Repository "${repoLabel}" path must stay inside the project root folder.`);
+    } else if (!root && !isWindowsAbsolutePath(repo.localPath)) {
+      errors.push(`Repository "${repoLabel}" local folder path must be a fully qualified path when project root folder is not set.`);
     }
 
     if (repo.gitHubUrl.trim() && !isSafeHttpUrl(repo.gitHubUrl)) {
@@ -408,6 +450,8 @@ function validateForm(): string[] {
       errors.push(`Project folder "${folderLabel}" must have a local folder path.`);
     } else if (root && !isCandidateInsideRoot(root, folder.localPath)) {
       errors.push(`Project folder "${folderLabel}" path must stay inside the project root folder.`);
+    } else if (!root && !isWindowsAbsolutePath(folder.localPath)) {
+      errors.push(`Project folder "${folderLabel}" local folder path must be a fully qualified path when project root folder is not set.`);
     }
   }
 
@@ -425,6 +469,11 @@ function validateForm(): string[] {
     for (const res of env.resources) {
       if (!res.label.trim()) {
         errors.push(`Resource in "${envName || 'environment'}" requires a label.`);
+      }
+      for (const fieldKey of Object.keys(res.fields)) {
+        if (isSecretFieldName(fieldKey)) {
+          errors.push(`Resource "${res.label || 'unnamed'}" cannot store secret field "${fieldKey}" in config.json.`);
+        }
       }
       if (res.kind === 'url' && res.fields.url?.trim() && !isSafeHttpUrl(res.fields.url)) {
         errors.push(`Resource "${res.label}" URL must start with http:// or https://.`);

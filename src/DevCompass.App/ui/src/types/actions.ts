@@ -21,7 +21,20 @@ export interface GlobalJsonCheckResult {
 }
 
 export interface DiscoveredProject {
-  kind: 'solution' | 'aspnetCore' | 'aspnetCoreMvc' | 'dotnetFrameworkMvc' | 'dotnetProject' | 'packageJson' | 'sqlProject' | string;
+  kind:
+    | 'solution'
+    | 'aspnetCore'
+    | 'aspnetCoreMvc'
+    | 'dotnetWorker'
+    | 'dotnetConsole'
+    | 'dotnetLibrary'
+    | 'dotnetTest'
+    | 'dotnetFrameworkMvc'
+    | 'dotnetFramework'
+    | 'dotnetProject'
+    | 'packageJson'
+    | 'sqlProject'
+    | string;
   name: string;
   filePath: string;
   directoryPath: string;
@@ -100,6 +113,10 @@ export interface LaunchActionResult {
   launched: boolean;
   message: string;
   serverNameToCopy: string | null;
+  remoteConnectionEstablished?: boolean;
+  requiresManualCompletion?: boolean;
+  targetHost?: string | null;
+  nextSteps?: string | null;
 }
 
 export interface StartRunRequest {

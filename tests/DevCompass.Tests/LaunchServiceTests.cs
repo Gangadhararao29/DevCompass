@@ -151,9 +151,18 @@ public sealed class LaunchServiceTests : IDisposable
             service.ExecuteAsync("iis", new LaunchActionRequest("app-1", EnvironmentId: "env-prod", ResourceId: "res-srv-prod")));
         Assert.True(iisProdEx.RequiresProductionConfirmation);
 
-        // Confirming PROD IIS returns serverNameToCopy.
+        // Confirming PROD IIS launches local IIS Manager without claiming remote connection succeeded.
         var iisResult = await service.ExecuteAsync("iis", new LaunchActionRequest("app-1", EnvironmentId: "env-prod", ResourceId: "res-srv-prod", ConfirmProduction: true));
+        Assert.True(iisResult.Launched);
         Assert.Equal("PRODWEB01", iisResult.ServerNameToCopy);
+        Assert.Equal("PRODWEB01", iisResult.TargetHost);
+        Assert.False(iisResult.RemoteConnectionEstablished);
+        Assert.True(iisResult.RequiresManualCompletion);
+        Assert.Contains("PRODWEB01", iisResult.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("not supported", iisResult.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.NotNull(iisResult.NextSteps);
+        Assert.Contains("Connect to a Server", iisResult.NextSteps, StringComparison.OrdinalIgnoreCase);
+        Assert.Empty(spy.Started[^1].ArgumentList);
 
         // GitHub PRs link.
         await service.ExecuteAsync("github", new LaunchActionRequest("app-1", RepositoryId: "repo-1", LinkType: "pulls"));
@@ -166,5 +175,111 @@ public sealed class LaunchServiceTests : IDisposable
         // Visual Studio opens .sln inside repo.
         await service.ExecuteAsync("visualStudio", new LaunchActionRequest("app-1", RepositoryId: "repo-1"));
         Assert.Equal([Path.Combine(_repoDir, "Sample.sln")], spy.Started[^1].ArgumentList);
+    }
+
+    [Fact]
+    public async Task LaunchIis_ValidatesHostAndPort_HandlesMissingTool_AndGuidesRemoteWorkflow()
+    {
+        var paths = new AppPaths(Path.Combine(_tempDir, "iis-data"));
+        using var storage = new StorageService(paths);
+        await storage.SaveStateAsync(new UserState
+        {
+            ToolPaths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["iisManager"] = Path.Combine(_fakeToolsDir, "InetMgr.exe")
+            }
+        });
+
+        await storage.CreateApplicationAsync(1, new ApplicationRecord
+        {
+            Id = "app-iis",
+            Name = "IisApp",
+            RootPath = _tempDir,
+            Repositories = [new RepositoryRecord { Id = "repo-1", Name = "Api", LocalPath = _repoDir }],
+            Environments =
+            [
+                new EnvironmentRecord
+                {
+                    Id = "env-dev",
+                    Name = "DEV",
+                    Order = 1,
+                    Resources =
+                    [
+                        new ResourceRecord
+                        {
+                            Id = "res-missing-host",
+                            Kind = "server",
+                            Label = "No Host IIS",
+                            Fields = new Dictionary<string, string> { ["siteName"] = "Default Web Site" }
+                        },
+                        new ResourceRecord
+                        {
+                            Id = "res-bad-port",
+                            Kind = "server",
+                            Label = "Bad Port IIS",
+                            Fields = new Dictionary<string, string> { ["host"] = "DEVWEB02", ["port"] = "notaport" }
+                        },
+                        new ResourceRecord
+                        {
+                            Id = "res-remote",
+                            Kind = "server",
+                            Label = "Remote IIS",
+                            Fields = new Dictionary<string, string> { ["host"] = "DEVWEB02", ["port"] = "8173", ["siteName"] = "PortalSite" }
+                        },
+                        new ResourceRecord
+                        {
+                            Id = "res-local",
+                            Kind = "server",
+                            Label = "Local IIS",
+                            Fields = new Dictionary<string, string> { ["host"] = "localhost", ["siteName"] = "LocalSite" }
+                        }
+                    ]
+                }
+            ]
+        });
+
+        var spy = new SpyProcessStarter();
+        var service = new LaunchService(storage, new ToolDetector(), spy);
+
+        // Missing host fails before launching InetMgr.exe.
+        await Assert.ThrowsAsync<ActionValidationException>(() =>
+            service.ExecuteAsync("iis", new LaunchActionRequest("app-iis", EnvironmentId: "env-dev", ResourceId: "res-missing-host")));
+        Assert.Empty(spy.Started);
+
+        // Invalid port fails before launching InetMgr.exe.
+        await Assert.ThrowsAsync<ActionValidationException>(() =>
+            service.ExecuteAsync("iis", new LaunchActionRequest("app-iis", EnvironmentId: "env-dev", ResourceId: "res-bad-port")));
+        Assert.Empty(spy.Started);
+
+        // Remote IIS includes requested host, port, site guidance, and never reports completed remote connection.
+        var remoteResult = await service.ExecuteAsync("iis", new LaunchActionRequest("app-iis", EnvironmentId: "env-dev", ResourceId: "res-remote"));
+        Assert.True(remoteResult.Launched);
+        Assert.False(remoteResult.RemoteConnectionEstablished);
+        Assert.True(remoteResult.RequiresManualCompletion);
+        Assert.Equal("DEVWEB02", remoteResult.TargetHost);
+        Assert.Equal("DEVWEB02", remoteResult.ServerNameToCopy);
+        Assert.Contains("DEVWEB02", remoteResult.NextSteps);
+        Assert.Contains("8173", remoteResult.NextSteps);
+        Assert.Contains("PortalSite", remoteResult.NextSteps);
+        Assert.Single(spy.Started);
+
+        // Localhost IIS opens local IIS Manager cleanly without claiming remote connection.
+        var localResult = await service.ExecuteAsync("iis", new LaunchActionRequest("app-iis", EnvironmentId: "env-dev", ResourceId: "res-local"));
+        Assert.True(localResult.Launched);
+        Assert.False(localResult.RemoteConnectionEstablished);
+        Assert.Equal("localhost", localResult.TargetHost);
+        Assert.Contains("LocalSite", localResult.NextSteps);
+
+        // Missing InetMgr.exe gives actionable fallback error.
+        await storage.SaveStateAsync(new UserState
+        {
+            ToolPaths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["iisManager"] = Path.Combine(_fakeToolsDir, "MissingInetMgr.exe")
+            }
+        });
+        var missingEx = await Assert.ThrowsAsync<ActionValidationException>(() =>
+            service.ExecuteAsync("iis", new LaunchActionRequest("app-iis", EnvironmentId: "env-dev", ResourceId: "res-remote")));
+        Assert.Contains("Remote Desktop", missingEx.Message, StringComparison.OrdinalIgnoreCase);
     }
 }
