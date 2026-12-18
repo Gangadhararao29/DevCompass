@@ -1,6 +1,15 @@
 <script setup lang="ts">
+import { onMounted } from 'vue';
 import { RouterView } from 'vue-router';
 import AppNavbar from './components/AppNavbar.vue';
+import SearchModal from './components/SearchModal.vue';
+import { useCompassStore } from './stores/compassStore';
+
+const compassStore = useCompassStore();
+
+onMounted(() => {
+  void compassStore.loadAll();
+});
 </script>
 
 <template>
@@ -11,4 +20,8 @@ import AppNavbar from './components/AppNavbar.vue';
   <main id="main-content" tabindex="-1">
     <RouterView />
   </main>
+  <SearchModal />
+  <div class="visually-hidden" aria-live="polite" aria-atomic="true">
+    {{ compassStore.statusAnnouncement }}
+  </div>
 </template>

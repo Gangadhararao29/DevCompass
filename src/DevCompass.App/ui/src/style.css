@@ -1,9 +1,5 @@
 @import 'bootstrap/dist/css/bootstrap.min.css';
 
-:root {
-  color-scheme: light;
-}
-
 body {
   min-block-size: 100dvh;
   background-color: var(--bs-tertiary-bg);
@@ -17,4 +13,58 @@ body {
 .nav-link[aria-current='page'] {
   font-weight: 600;
   border-block-end: 2px solid currentColor;
+}
+
+.env-tab {
+  position: relative;
+}
+
+.env-tab[aria-selected='true'] {
+  font-weight: 600;
+}
+
+.env-tab[aria-selected='true']::after {
+  content: '';
+  position: absolute;
+  inset-inline: 0;
+  inset-block-end: 0;
+  border-block-end: 3px solid var(--bs-primary);
+}
+
+.env-tab-prod[aria-selected='true']::after {
+  border-block-end-color: var(--bs-danger);
+}
+
+.production-banner {
+  background-color: #b91c1c;
+  color: #ffffff;
+  border-radius: var(--bs-border-radius);
+  padding: 0.65rem 1rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+dialog.dc-dialog {
+  border: 1px solid var(--bs-border-color);
+  border-radius: var(--bs-border-radius-lg);
+  background-color: var(--bs-body-bg);
+  color: var(--bs-body-color);
+  padding: 0;
+  inline-size: min(42rem, calc(100dvw - 2rem));
+  max-block-size: calc(100dvh - 3rem);
+}
+
+dialog.dc-dialog::backdrop {
+  background-color: rgba(0, 0, 0, 0.55);
+}
+
+.workspace-sidebar {
+  inline-size: 100%;
+}
+
+@media (min-width: 992px) {
+  .workspace-sidebar {
+    inline-size: 19rem;
+    flex-shrink: 0;
+  }
 }

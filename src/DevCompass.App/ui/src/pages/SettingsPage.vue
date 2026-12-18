@@ -1,28 +1,278 @@
 <script setup lang="ts">
-import { onMounted } from 'vue';
+import { onMounted, ref } from 'vue';
+import { Download, FolderOpen, RotateCcw, Upload } from '@lucide/vue';
+import ConfirmDialog from '../components/ConfirmDialog.vue';
+import * as configApi from '../api/configApi';
+import { formatError, useCompassStore } from '../stores/compassStore';
 import { useSystemStore } from '../stores/systemStore';
+import type { ImportPreviewResult } from '../types/config';
 
+const store = useCompassStore();
 const systemStore = useSystemStore();
+
+const rawImportJson = ref('');
+const importPreview = ref<ImportPreviewResult | null>(null);
+const importError = ref<string | null>(null);
+const importBusy = ref(false);
+const restoreTarget = ref<string | null>(null);
+const restoreDialogOpen = ref(false);
 
 onMounted(() => {
   if (!systemStore.health && !systemStore.loading) {
     void systemStore.loadHealth();
   }
 });
+
+async function handleExport(): Promise<void> {
+  importError.value = null;
+  try {
+    await configApi.downloadExport();
+    store.announce('Export downloaded.');
+  } catch (err) {
+    importError.value = formatError(err, 'Export failed.');
+  }
+}
+
+async function handleFileSelected(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  if (!file) return;
+
+  rawImportJson.value = await file.text();
+  await runPreview();
+}
+
+async function runPreview(): Promise<void> {
+  importError.value = null;
+  importPreview.value = null;
+  if (!rawImportJson.value.trim()) return;
+
+  importBusy.value = true;
+  try {
+    importPreview.value = await configApi.previewImport(rawImportJson.value);
+  } catch (err) {
+    importError.value = formatError(err, 'Could not preview import JSON.');
+  } finally {
+    importBusy.value = false;
+  }
+}
+
+async function applyImportNow(): Promise<void> {
+  importError.value = null;
+  importBusy.value = true;
+  try {
+    const updated = await configApi.applyImport(rawImportJson.value, store.config.revision);
+    await store.refreshAfterImport(updated);
+    importPreview.value = null;
+    rawImportJson.value = '';
+  } catch (err) {
+    importError.value = formatError(err, 'Could not apply import.');
+  } finally {
+    importBusy.value = false;
+  }
+}
+
+function promptRestore(fileName: string): void {
+  restoreTarget.value = fileName;
+  restoreDialogOpen.value = true;
+}
+
+async function confirmRestore(): Promise<void> {
+  const target = restoreTarget.value;
+  restoreDialogOpen.value = false;
+  restoreTarget.value = null;
+  if (target) {
+    await store.recoverLatestBackup(target);
+  }
+}
+
+async function browseOverride(repoId: string, currentPath: string): Promise<void> {
+  try {
+    const result = await configApi.pickFolder(currentPath || undefined);
+    if (!result.cancelled && result.path) {
+      await store.setRepoPathOverride(repoId, result.path);
+    }
+  } catch (err) {
+    importError.value = formatError(err, 'Could not pick folder.');
+  }
+}
 </script>
 
 <template>
   <section class="container-lg py-4">
-    <h1 class="h3 mb-2">Settings &amp; Diagnostics</h1>
-    <div class="card">
-      <div class="card-body">
-        <p class="text-body-secondary mb-2">
-          Theme, tool path overrides, backups, import, and export will be added in Milestones 2–4.
-        </p>
-        <p v-if="systemStore.health" class="mb-0 small">
-          Storage directory: <code>{{ systemStore.health.dataDirectory }}</code>
-        </p>
+    <h1 class="h3 mb-4">Settings, Backups &amp; Transfer</h1>
+
+    <div v-if="importError" class="alert alert-danger" role="alert">
+      {{ importError }}
+    </div>
+
+    <div class="row g-4">
+      <div class="col-lg-6">
+        <div class="card mb-4">
+          <div class="card-body">
+            <h2 class="h5 mb-3">Appearance</h2>
+            <div class="d-flex align-items-center justify-content-between">
+              <span>Current theme: <strong class="text-capitalize">{{ store.state.theme }}</strong></span>
+              <button type="button" class="btn btn-outline-primary btn-sm" @click="store.toggleTheme()">
+                Switch to {{ store.state.theme === 'dark' ? 'Light' : 'Dark' }} Theme
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card mb-4">
+          <div class="card-body">
+            <h2 class="h5 mb-3">Personal Repository Path Overrides</h2>
+            <p class="small text-body-secondary">
+              Overrides are saved locally in <code>state.json</code> and do not affect shared <code>config.json</code> exports.
+            </p>
+            <p v-if="store.applications.length === 0" class="small text-body-secondary mb-0">
+              No repositories configured yet.
+            </p>
+            <div v-for="app in store.applications" :key="`ov-${app.id}`" class="mb-3">
+              <div v-for="repo in app.repositories" :key="repo.id" class="mb-2">
+                <label :for="`ov-input-${repo.id}`" class="form-label small mb-1">
+                  {{ app.name }} — {{ repo.name }}
+                </label>
+                <div class="input-group input-group-sm">
+                  <input
+                    :id="`ov-input-${repo.id}`"
+                    type="text"
+                    class="form-control"
+                    :placeholder="repo.localPath || 'No shared path'"
+                    :value="store.state.localRepositoryPathOverrides[repo.id] ?? ''"
+                    @change="(e) => store.setRepoPathOverride(repo.id, (e.target as HTMLInputElement).value)"
+                  />
+                  <button
+                    type="button"
+                    class="btn btn-outline-secondary"
+                    @click="browseOverride(repo.id, store.effectiveRepoPath(repo).path)"
+                  >
+                    <FolderOpen :size="14" aria-hidden="true" />
+                  </button>
+                  <button
+                    v-if="store.state.localRepositoryPathOverrides[repo.id]"
+                    type="button"
+                    class="btn btn-outline-danger"
+                    @click="store.setRepoPathOverride(repo.id, '')"
+                  >
+                    Clear
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-body">
+            <h2 class="h5 mb-3">Diagnostics</h2>
+            <dl v-if="systemStore.health" class="row small mb-0">
+              <dt class="col-sm-4 text-body-secondary">Version</dt>
+              <dd class="col-sm-8">{{ systemStore.health.version }} ({{ systemStore.health.milestone }})</dd>
+              <dt class="col-sm-4 text-body-secondary">Loopback Port</dt>
+              <dd class="col-sm-8"><code>127.0.0.1:{{ systemStore.health.port ?? 'N/A' }}</code></dd>
+              <dt class="col-sm-4 text-body-secondary">Data Folder</dt>
+              <dd class="col-sm-8 text-break"><code>{{ systemStore.health.dataDirectory }}</code></dd>
+              <dt class="col-sm-4 text-body-secondary">Config Revision</dt>
+              <dd class="col-sm-8">{{ store.config.revision }}</dd>
+            </dl>
+          </div>
+        </div>
+      </div>
+
+      <div class="col-lg-6">
+        <div class="card mb-4">
+          <div class="card-body">
+            <h2 class="h5 mb-3">Import &amp; Export Configuration</h2>
+            <div class="mb-3">
+              <button type="button" class="btn btn-outline-primary btn-sm d-inline-flex align-items-center gap-1" @click="handleExport()">
+                <Download :size="15" aria-hidden="true" />
+                <span>Export Shareable config.json</span>
+              </button>
+            </div>
+
+            <div class="mb-2">
+              <label for="import-file-input" class="form-label small">Choose a <code>config.json</code> file to preview &amp; import</label>
+              <input
+                id="import-file-input"
+                type="file"
+                accept=".json,application/json"
+                class="form-control form-control-sm"
+                @change="handleFileSelected"
+              />
+            </div>
+
+            <div v-if="importPreview" class="border rounded p-3 mt-3 bg-body-tertiary">
+              <h3 class="h6 mb-2">Import Preview</h3>
+              <div v-if="!importPreview.isValid" class="text-danger small">
+                <p class="mb-1 fw-semibold">Validation failed:</p>
+                <ul class="mb-0">
+                  <li v-for="err in importPreview.errors" :key="err">{{ err }}</li>
+                </ul>
+              </div>
+              <div v-else>
+                <ul class="small mb-2">
+                  <li>Added applications: <strong>{{ importPreview.addedApplications.length }}</strong> ({{ importPreview.addedApplications.join(', ') || 'none' }})</li>
+                  <li>Updated applications: <strong>{{ importPreview.updatedApplications.length }}</strong> ({{ importPreview.updatedApplications.join(', ') || 'none' }})</li>
+                  <li>Unchanged applications: <strong>{{ importPreview.unchangedCount }}</strong></li>
+                </ul>
+                <p v-for="w in importPreview.warnings" :key="w" class="small text-warning-emphasis mb-2">
+                  {{ w }}
+                </p>
+                <button
+                  type="button"
+                  class="btn btn-primary btn-sm d-inline-flex align-items-center gap-1"
+                  :disabled="importBusy"
+                  @click="applyImportNow()"
+                >
+                  <Upload :size="15" aria-hidden="true" />
+                  <span>{{ importBusy ? 'Importing...' : 'Apply Import' }}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-body">
+            <h2 class="h5 mb-3">Config Backups (Latest 10)</h2>
+            <p v-if="store.backups.length === 0" class="small text-body-secondary mb-0">
+              No backups created yet. Backups are created automatically before every change.
+            </p>
+            <ul v-else class="list-group list-group-flush">
+              <li
+                v-for="b in store.backups"
+                :key="b.fileName"
+                class="list-group-item px-0 d-flex align-items-center justify-content-between gap-2"
+              >
+                <div class="small">
+                  <code class="d-block">{{ b.fileName }}</code>
+                  <span class="text-body-secondary">{{ new Date(b.createdAtUtc).toLocaleString() }} • {{ b.sizeBytes }} bytes</span>
+                </div>
+                <button
+                  type="button"
+                  class="btn btn-outline-secondary btn-sm d-inline-flex align-items-center gap-1"
+                  :disabled="store.saving"
+                  @click="promptRestore(b.fileName)"
+                >
+                  <RotateCcw :size="14" aria-hidden="true" />
+                  <span>Restore</span>
+                </button>
+              </li>
+            </ul>
+          </div>
+        </div>
       </div>
     </div>
+
+    <ConfirmDialog
+      :open="restoreDialogOpen"
+      title="Restore Backup"
+      :message="`Restore configuration from '${restoreTarget}'? Any current config.json will be preserved before restoring.`"
+      confirm-label="Restore"
+      @confirm="confirmRestore()"
+      @cancel="restoreDialogOpen = false"
+    />
   </section>
 </template>

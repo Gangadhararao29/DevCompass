@@ -1,5 +1,7 @@
 using System.Net;
 using System.Reflection;
+using DevCompass.App.Features.Apps;
+using DevCompass.App.Features.Storage;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Serilog;
@@ -13,6 +15,7 @@ public sealed class DevCompassServerOptions
     public bool UseKestrelLoopbackZero { get; init; } = true;
     public bool AllowPortlessLoopbackHost { get; init; }
     public bool UseEmbeddedUi { get; init; } = true;
+    public IFolderPicker? FolderPickerOverride { get; init; }
 }
 
 public static class AppHostBuilder
@@ -52,6 +55,8 @@ public static class AppHostBuilder
 
         builder.Services.AddSingleton(paths);
         builder.Services.AddSingleton(tokenProvider);
+        builder.Services.AddSingleton<StorageService>();
+        builder.Services.AddSingleton<IFolderPicker>(serverOptions.FolderPickerOverride ?? new WinFormsFolderPicker());
         builder.Services.AddSingleton<IRunTracker, NullRunTracker>();
         builder.Services.AddProblemDetails();
 
@@ -94,12 +99,15 @@ public static class AppHostBuilder
             {
                 app = "DevCompass",
                 version,
-                milestone = "M1",
+                milestone = "M2",
                 port = GetBoundPort(),
                 dataDirectory = paths.DataDirectory,
                 startedAtUtc
             });
         });
+
+        app.MapAppsEndpoints();
+        app.MapStateAndTransferEndpoints();
 
         if (serverOptions.UseEmbeddedUi)
         {

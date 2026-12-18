@@ -1,10 +1,23 @@
 <script setup lang="ts">
-import { Compass, LayoutGrid, Pencil, Play, Settings, ShieldCheck, ShieldAlert } from 'lucide-vue-next';
+import {
+  Compass,
+  LayoutGrid,
+  Moon,
+  Pencil,
+  Play,
+  Search,
+  Settings,
+  ShieldAlert,
+  ShieldCheck,
+  Sun
+} from '@lucide/vue';
 import { RouterLink, useRoute } from 'vue-router';
+import { useCompassStore } from '../stores/compassStore';
 import { useSystemStore } from '../stores/systemStore';
 
 const route = useRoute();
 const systemStore = useSystemStore();
+const compassStore = useCompassStore();
 
 const navItems = [
   { to: '/', label: 'Workspace', icon: LayoutGrid },
@@ -17,7 +30,7 @@ const navItems = [
 <template>
   <header class="border-bottom bg-body">
     <div class="container-fluid px-3 py-2 d-flex flex-wrap align-items-center justify-content-between gap-3">
-      <div class="d-flex align-items-center gap-3">
+      <div class="d-flex align-items-center gap-3 flex-wrap">
         <RouterLink to="/" class="d-inline-flex align-items-center gap-2 text-decoration-none text-body fw-semibold">
           <Compass :size="22" aria-hidden="true" class="text-primary" />
           <span>DevCompass</span>
@@ -40,6 +53,27 @@ const navItems = [
       </div>
 
       <div class="d-flex align-items-center gap-2">
+        <button
+          type="button"
+          class="btn btn-outline-secondary btn-sm d-inline-flex align-items-center gap-1"
+          @click="compassStore.searchOpen = true"
+        >
+          <Search :size="15" aria-hidden="true" />
+          <span>Search</span>
+          <kbd class="ms-1 small">Ctrl+K</kbd>
+        </button>
+
+        <button
+          type="button"
+          class="btn btn-outline-secondary btn-sm d-inline-flex align-items-center gap-1"
+          :aria-label="compassStore.state.theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'"
+          @click="compassStore.toggleTheme()"
+        >
+          <Sun v-if="compassStore.state.theme === 'dark'" :size="15" aria-hidden="true" />
+          <Moon v-else :size="15" aria-hidden="true" />
+          <span class="d-none d-sm-inline">{{ compassStore.state.theme === 'dark' ? 'Light' : 'Dark' }}</span>
+        </button>
+
         <span
           v-if="systemStore.tokenPresent"
           class="badge text-bg-success d-inline-flex align-items-center gap-1"

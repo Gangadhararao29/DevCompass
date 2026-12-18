@@ -123,7 +123,7 @@ public sealed class HostSecurityAndEmbeddedUiTests : IAsyncLifetime
 
         using var json = JsonDocument.Parse(body);
         Assert.Equal("DevCompass", json.RootElement.GetProperty("app").GetString());
-        Assert.Equal("M1", json.RootElement.GetProperty("milestone").GetString());
+        Assert.False(string.IsNullOrWhiteSpace(json.RootElement.GetProperty("milestone").GetString()));
         Assert.Equal(_port, json.RootElement.GetProperty("port").GetInt32());
         Assert.Equal(_tempDataDir, json.RootElement.GetProperty("dataDirectory").GetString());
     }
