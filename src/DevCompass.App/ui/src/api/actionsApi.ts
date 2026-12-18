@@ -7,6 +7,7 @@ import type {
   MasterFolderResponse,
   ProjectDiscoveryResult,
   ProjectRootDiscoveryResponse,
+  RepositoryReadmeResponse,
   RepositoryScanResult,
   RunOutputLine,
   RunSummary,
@@ -75,6 +76,46 @@ export async function executeAction(
 export async function scanRepository(repositoryId: string): Promise<RepositoryScanResult> {
   return apiFetch<RepositoryScanResult>(`/api/repositories/${encodeURIComponent(repositoryId)}/scan`, {
     method: 'POST'
+  });
+}
+
+export async function getRepositoryReadme(
+  repositoryId: string,
+  relativePath?: string
+): Promise<RepositoryReadmeResponse> {
+  const query = relativePath ? `?path=${encodeURIComponent(relativePath)}` : '';
+  return apiFetch<RepositoryReadmeResponse>(`/api/repositories/${encodeURIComponent(repositoryId)}/readme${query}`);
+}
+
+export async function getRepositoryReadmeAssetDataUrl(
+  repositoryId: string,
+  relativePath: string
+): Promise<string> {
+  const headers = new Headers();
+  const token = getSessionToken();
+  if (token) headers.set('X-DevCompass-Token', token);
+
+  const response = await fetch(
+    `/api/repositories/${encodeURIComponent(repositoryId)}/readme-asset?path=${encodeURIComponent(relativePath)}`,
+    { headers, cache: 'no-store' }
+  );
+
+  if (!response.ok) {
+    throw new ApiError(response.status, 'Asset load failed', `HTTP ${response.status}`);
+  }
+
+  const blob = await response.blob();
+  return await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        resolve(reader.result);
+      } else {
+        reject(new Error('Failed to encode asset preview.'));
+      }
+    };
+    reader.onerror = () => reject(new Error('Failed to read image asset.'));
+    reader.readAsDataURL(blob);
   });
 }
 

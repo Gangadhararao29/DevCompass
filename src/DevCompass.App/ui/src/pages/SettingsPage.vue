@@ -1,8 +1,25 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue';
-import { Copy, Download, FolderOpen, RefreshCw, RotateCcw, Upload } from '@lucide/vue';
+import {
+  Activity,
+  ArrowLeftRight,
+  CheckCircle2,
+  Copy,
+  Download,
+  FolderGit2,
+  FolderOpen,
+  History,
+  Moon,
+  Palette,
+  RefreshCw,
+  RotateCcw,
+  Settings as SettingsIcon,
+  Sun,
+  Upload,
+  Wrench,
+  XCircle
+} from '@lucide/vue';
 import ConfirmDialog from '../components/ConfirmDialog.vue';
-import * as actionsApi from '../api/actionsApi';
 import * as configApi from '../api/configApi';
 import { formatError, useCompassStore } from '../stores/compassStore';
 import { useSystemStore } from '../stores/systemStore';
@@ -54,7 +71,10 @@ async function copyDiagnostics(): Promise<void> {
 async function loadTools(): Promise<void> {
   toolsLoading.value = true;
   try {
-    tools.value = await actionsApi.getTools();
+    tools.value = await systemStore.loadTools(true);
+    if (systemStore.toolsError) {
+      importError.value = systemStore.toolsError;
+    }
     const map: Record<string, string> = {};
     for (const t of tools.value) {
       map[t.id] = t.overridePath ?? store.state.toolPaths[t.id] ?? '';
@@ -176,22 +196,46 @@ async function browseOverride(appRootPath: string, repoId: string, currentPath: 
     importError.value = formatError(err, 'Could not pick folder.');
   }
 }
+
+async function selectTheme(theme: 'light' | 'dark'): Promise<void> {
+  if (store.state.theme !== theme) {
+    await store.toggleTheme();
+  }
+}
 </script>
 
 <template>
-  <section class="container-lg py-4">
-    <h1 class="h3 mb-4">Settings, Tools, Backups &amp; Transfer</h1>
+  <section class="dc-page-container">
+    <header class="dc-page-header">
+      <div>
+        <h1 class="h4 mb-1 d-flex align-items-center gap-2">
+          <SettingsIcon :size="20" aria-hidden="true" class="dc-pane-icon" />
+          <span>Settings, Tools, Backups &amp; Transfer</span>
+        </h1>
+        <p class="small text-body-secondary mb-0">
+          Manage appearance, local tool path overrides, repository path overrides, backups, import/export, and diagnostics.
+        </p>
+      </div>
+    </header>
 
-    <div v-if="importError" class="alert alert-danger" role="alert">
+    <div v-if="importError" class="alert alert-danger mb-0" role="alert">
       {{ importError }}
     </div>
 
-    <div class="card mb-4">
+    <div class="card">
       <div class="card-body">
-        <div class="d-flex justify-content-between align-items-center mb-3">
-          <h2 class="h5 mb-0">Detected Tools &amp; Manual Overrides</h2>
-          <button type="button" class="btn btn-outline-primary btn-sm d-inline-flex align-items-center gap-1" :disabled="toolsLoading" @click="loadTools()">
-            <RefreshCw :size="14" aria-hidden="true" />
+        <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+          <h2 class="dc-section-heading">
+            <Wrench :size="17" aria-hidden="true" class="dc-pane-icon" />
+            <span>Detected Tools &amp; Manual Overrides</span>
+          </h2>
+          <button
+            type="button"
+            class="btn btn-outline-primary btn-sm d-inline-flex align-items-center gap-1"
+            :disabled="toolsLoading"
+            @click="loadTools()"
+          >
+            <RefreshCw :size="14" :class="{ 'dc-spin': toolsLoading }" aria-hidden="true" />
             <span>Re-detect</span>
           </button>
         </div>
@@ -210,8 +254,13 @@ async function browseOverride(appRootPath: string, repoId: string, currentPath: 
               <tr v-for="t in tools" :key="t.id">
                 <td class="fw-semibold">{{ t.displayName }}</td>
                 <td>
-                  <span class="badge" :class="t.available ? 'text-bg-success' : 'text-bg-secondary'">
-                    {{ t.available ? 'Available' : 'Missing' }}
+                  <span
+                    class="badge d-inline-flex align-items-center gap-1"
+                    :class="t.available ? 'text-bg-success' : 'text-bg-secondary'"
+                  >
+                    <CheckCircle2 v-if="t.available" :size="12" aria-hidden="true" />
+                    <XCircle v-else :size="12" aria-hidden="true" />
+                    <span>{{ t.available ? 'Available' : 'Missing' }}</span>
                   </span>
                 </td>
                 <td class="small">
@@ -247,23 +296,53 @@ async function browseOverride(appRootPath: string, repoId: string, currentPath: 
       </div>
     </div>
 
-    <div class="row g-4">
-      <div class="col-lg-6">
-        <div class="card mb-4">
+    <div class="row g-3">
+      <div class="col-lg-6 d-flex flex-column gap-3">
+        <div class="card">
           <div class="card-body">
-            <h2 class="h5 mb-3">Appearance</h2>
-            <div class="d-flex align-items-center justify-content-between">
-              <span>Current theme: <strong class="text-capitalize">{{ store.state.theme }}</strong></span>
-              <button type="button" class="btn btn-outline-primary btn-sm" @click="store.toggleTheme()">
-                Switch to {{ store.state.theme === 'dark' ? 'Light' : 'Dark' }} Theme
+            <h2 class="dc-section-heading mb-3">
+              <Palette :size="17" aria-hidden="true" class="dc-pane-icon" />
+              <span>Appearance</span>
+            </h2>
+            <div class="d-flex gap-2" role="radiogroup" aria-label="Theme selection">
+              <button
+                type="button"
+                role="radio"
+                class="dc-theme-choice"
+                :class="{ 'is-selected': store.state.theme === 'light' }"
+                :aria-checked="store.state.theme === 'light'"
+                @click="selectTheme('light')"
+              >
+                <Sun :size="17" aria-hidden="true" />
+                <span>
+                  <span class="d-block small fw-semibold">Light Theme</span>
+                  <span class="d-block small text-body-secondary">Crisp high-contrast daylight</span>
+                </span>
+              </button>
+              <button
+                type="button"
+                role="radio"
+                class="dc-theme-choice"
+                :class="{ 'is-selected': store.state.theme === 'dark' }"
+                :aria-checked="store.state.theme === 'dark'"
+                @click="selectTheme('dark')"
+              >
+                <Moon :size="17" aria-hidden="true" />
+                <span>
+                  <span class="d-block small fw-semibold">Dark Theme</span>
+                  <span class="d-block small text-body-secondary">Layered charcoal surfaces</span>
+                </span>
               </button>
             </div>
           </div>
         </div>
 
-        <div class="card mb-4">
+        <div class="card">
           <div class="card-body">
-            <h2 class="h5 mb-3">Personal Repository Path Overrides</h2>
+            <h2 class="dc-section-heading mb-2">
+              <FolderGit2 :size="17" aria-hidden="true" class="dc-pane-icon" />
+              <span>Personal Repository Path Overrides</span>
+            </h2>
             <p class="small text-body-secondary">
               Overrides are saved locally in <code>state.json</code> and do not affect shared <code>config.json</code> exports.
             </p>
@@ -314,7 +393,10 @@ async function browseOverride(appRootPath: string, repoId: string, currentPath: 
         <div class="card">
           <div class="card-body">
             <div class="d-flex justify-content-between align-items-center mb-3">
-              <h2 class="h5 mb-0">Diagnostics</h2>
+              <h2 class="dc-section-heading">
+                <Activity :size="17" aria-hidden="true" class="dc-pane-icon" />
+                <span>Diagnostics</span>
+              </h2>
               <div class="d-flex gap-2">
                 <button type="button" class="btn btn-outline-secondary btn-sm" @click="loadDiagnostics()">
                   Refresh
@@ -354,10 +436,13 @@ async function browseOverride(appRootPath: string, repoId: string, currentPath: 
         </div>
       </div>
 
-      <div class="col-lg-6">
-        <div class="card mb-4">
+      <div class="col-lg-6 d-flex flex-column gap-3">
+        <div class="card">
           <div class="card-body">
-            <h2 class="h5 mb-3">Import &amp; Export Configuration</h2>
+            <h2 class="dc-section-heading mb-3">
+              <ArrowLeftRight :size="17" aria-hidden="true" class="dc-pane-icon" />
+              <span>Import &amp; Export Configuration</span>
+            </h2>
             <div class="mb-3">
               <button type="button" class="btn btn-outline-primary btn-sm d-inline-flex align-items-center gap-1" @click="handleExport()">
                 <Download :size="15" aria-hidden="true" />
@@ -424,7 +509,10 @@ async function browseOverride(appRootPath: string, repoId: string, currentPath: 
 
         <div class="card">
           <div class="card-body">
-            <h2 class="h5 mb-3">Config Backups (Latest 10)</h2>
+            <h2 class="dc-section-heading mb-3">
+              <History :size="17" aria-hidden="true" class="dc-pane-icon" />
+              <span>Config Backups (Latest 10)</span>
+            </h2>
             <p v-if="store.backups.length === 0" class="small text-body-secondary mb-0">
               No backups created yet. Backups are created automatically before every change.
             </p>

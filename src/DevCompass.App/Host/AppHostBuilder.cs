@@ -65,6 +65,7 @@ public static class AppHostBuilder
         builder.Services.AddSingleton<ToolDetector>();
         builder.Services.AddSingleton<LaunchService>();
         builder.Services.AddSingleton<ProjectDiscoveryService>();
+        builder.Services.AddSingleton<RepositoryReadmeService>();
         builder.Services.AddSingleton<RunCommandBuilder>();
         builder.Services.AddSingleton<RunManager>();
         builder.Services.AddSingleton<IRunTracker>(sp => sp.GetRequiredService<RunManager>());

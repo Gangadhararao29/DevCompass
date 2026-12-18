@@ -94,7 +94,7 @@ public sealed class LaunchService
             "visualstudio" => await LaunchVisualStudioAsync(app, state, request, cancellationToken).ConfigureAwait(false),
             "vscode" => await LaunchVsCodeAsync(app, state, request, cancellationToken).ConfigureAwait(false),
             "terminal" => await LaunchTerminalAsync(app, state, request, cancellationToken).ConfigureAwait(false),
-            "ssms" => await LaunchSsmsAsync(env, state, request, cancellationToken).ConfigureAwait(false),
+            "ssms" => await LaunchSsmsAsync(app, env, state, request, cancellationToken).ConfigureAwait(false),
             "rdp" => await LaunchRdpAsync(env, state, request, cancellationToken).ConfigureAwait(false),
             "iis" => await LaunchIisAsync(env, state, request, cancellationToken).ConfigureAwait(false),
             _ => throw new ActionValidationException($"Unknown launch action '{action}'.", 404)
@@ -311,11 +311,47 @@ public sealed class LaunchService
     }
 
     private async Task<LaunchActionResult> LaunchSsmsAsync(
+        ApplicationRecord app,
         EnvironmentRecord? env,
         UserState state,
         LaunchActionRequest request,
         CancellationToken ct)
     {
+        if (!string.IsNullOrWhiteSpace(request.RepositoryId) && string.IsNullOrWhiteSpace(request.ResourceId))
+        {
+            var repo = RequireRepository(app, request.RepositoryId);
+            var repoPath = RequireExistingDirectory(ResolveRepositoryPath(app, repo, state), $"Repository '{repo.Name}'");
+
+            var repoSsms = await _toolDetector.DetectSingleAsync("ssms", state, ct).ConfigureAwait(false);
+            if (!repoSsms.Available || string.IsNullOrEmpty(repoSsms.ResolvedPath))
+            {
+                throw new ActionValidationException(repoSsms.Note ?? "SSMS (Ssms.exe) was not found. Configure its path in Settings.");
+            }
+
+            var targetFile = Directory.EnumerateFiles(repoPath, "*.ssmssln", SearchOption.AllDirectories)
+                .Concat(Directory.EnumerateFiles(repoPath, "*.sql", SearchOption.AllDirectories))
+                .FirstOrDefault(p =>
+                    !IsIgnoredBuildPath(p) &&
+                    PathGuard.IsPathInside(p, repoPath) &&
+                    (string.IsNullOrWhiteSpace(app.RootPath) || PathGuard.IsPathInside(p, app.RootPath)));
+
+            var repoPsi = new ProcessStartInfo(repoSsms.ResolvedPath)
+            {
+                UseShellExecute = false,
+                WorkingDirectory = repoPath
+            };
+            if (!string.IsNullOrEmpty(targetFile))
+            {
+                repoPsi.ArgumentList.Add(targetFile);
+            }
+            _processStarter.Start(repoPsi);
+            return new LaunchActionResult(
+                true,
+                targetFile is not null
+                    ? $"Opened '{Path.GetFileName(targetFile)}' in SSMS."
+                    : $"Opened SSMS for repository '{repo.Name}'.");
+        }
+
         var resource = RequireResource(env, request.ResourceId);
         if (env?.IsProduction == true && !request.ConfirmProduction)
         {

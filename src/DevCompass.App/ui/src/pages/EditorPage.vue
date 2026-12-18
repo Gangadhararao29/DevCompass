@@ -1,11 +1,25 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { FolderOpen, FolderSearch, Plus, Save, Trash2 } from '@lucide/vue';
+import {
+  AlertCircle,
+  ChevronDown,
+  ChevronRight,
+  Folder,
+  FolderGit2,
+  FolderOpen,
+  FolderSearch,
+  Layers,
+  Pencil,
+  Plus,
+  Save,
+  Trash2
+} from '@lucide/vue';
 import ConfirmDialog from '../components/ConfirmDialog.vue';
 import * as actionsApi from '../api/actionsApi';
 import * as configApi from '../api/configApi';
 import { formatError, useCompassStore } from '../stores/compassStore';
+import { SUPPORTED_IDE_IDS, useSystemStore } from '../stores/systemStore';
 import {
   createGuid,
   isCandidateInsideRoot,
@@ -22,8 +36,28 @@ import {
 } from '../types/config';
 
 const store = useCompassStore();
+const systemStore = useSystemStore();
 const route = useRoute();
 const router = useRouter();
+
+onMounted(() => {
+  void systemStore.loadTools();
+});
+
+function isSupportedIde(ide: string | undefined | null): boolean {
+  return Boolean(ide && (SUPPORTED_IDE_IDS as readonly string[]).includes(ide));
+}
+
+function ideAvailabilitySuffix(ide: string): string {
+  if (!systemStore.toolsLoaded) return '';
+  const tool = systemStore.getTool(ide);
+  return tool?.available ? ' (Available)' : ' (Unavailable)';
+}
+
+function isConfiguredIdeUnavailable(ide: string | undefined | null): boolean {
+  if (!systemStore.toolsLoaded || !isSupportedIde(ide)) return false;
+  return !systemStore.getTool(ide!)?.available;
+}
 
 const isNewMode = ref(true);
 const hadRootPath = ref(false);
@@ -38,6 +72,26 @@ const deleteDialogOpen = ref(false);
 const errorSummaryRef = ref<HTMLDivElement | null>(null);
 const customFieldKey = ref<Record<string, string>>({});
 const customFieldVal = ref<Record<string, string>>({});
+
+type EditorSection = 'details' | 'repositories' | 'folders' | 'environments';
+const activeSection = ref<EditorSection>('details');
+const collapsedRepoIds = ref<Record<string, boolean>>({});
+const activeEnvId = ref<string>('');
+
+function toggleRepoCollapsed(repoId: string): void {
+  collapsedRepoIds.value[repoId] = !collapsedRepoIds.value[repoId];
+}
+
+watch(
+  () => draft.value.environments.map((e) => e.id).join(','),
+  () => {
+    const envs = draft.value.environments;
+    if (envs.length > 0 && !envs.some((e) => e.id === activeEnvId.value)) {
+      activeEnvId.value = envs[0].id;
+    }
+  },
+  { immediate: true }
+);
 
 function createBlankApp(): ApplicationRecord {
   return {
@@ -225,6 +279,8 @@ function addRepository(): void {
     commands: []
   };
   draft.value.repositories.push(newRepo);
+  collapsedRepoIds.value[newRepo.id] = false;
+  activeSection.value = 'repositories';
 }
 
 function removeRepository(index: number): void {
@@ -307,13 +363,15 @@ function addCommand(repo: RepositoryRecord): void {
 
 function addEnvironment(): void {
   const nextOrder = draft.value.environments.length + 1;
-  draft.value.environments.push({
+  const newEnv: EnvironmentRecord = {
     id: createGuid(),
     name: `ENV${nextOrder}`,
     order: nextOrder,
     isProduction: false,
     resources: []
-  });
+  };
+  draft.value.environments.push(newEnv);
+  activeEnvId.value = newEnv.id;
 }
 
 function removeEnvironment(index: number): void {
@@ -494,6 +552,9 @@ async function handleSubmit(): Promise<void> {
   const errors = validateForm();
   validationErrors.value = errors;
   if (errors.length > 0) {
+    for (const r of draft.value.repositories) {
+      collapsedRepoIds.value[r.id] = false;
+    }
     await nextTick();
     errorSummaryRef.value?.focus();
     return;
@@ -542,9 +603,18 @@ async function reloadAfterConflict(): Promise<void> {
 </script>
 
 <template>
-  <section class="container-lg py-4">
-    <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
-      <h1 class="h3 mb-0">{{ isNewMode ? 'New Project' : `Edit Project: ${draft.name || 'Project'}` }}</h1>
+  <section class="dc-page-container">
+    <header class="dc-page-header">
+      <div>
+        <h1 class="h4 mb-1 d-flex align-items-center gap-2">
+          <Pencil :size="20" aria-hidden="true" class="dc-pane-icon" />
+          <span>{{ isNewMode ? 'New Workspace' : `Edit Workspace: ${draft.name || 'Project'}` }}</span>
+        </h1>
+        <p class="small text-body-secondary mb-0">
+          Configure project metadata, repositories under the project root, extra folders, and environment resources.
+        </p>
+      </div>
+
       <div class="d-flex flex-wrap align-items-center gap-2">
         <label for="editor-app-select" class="visually-hidden">Select project to edit</label>
         <select
@@ -554,7 +624,7 @@ async function reloadAfterConflict(): Promise<void> {
           :value="isNewMode ? '' : draft.id"
           @change="(e) => { const v = (e.target as HTMLSelectElement).value; if (v) switchToApp(v); }"
         >
-          <option value="" disabled>Select existing project...</option>
+          <option value="" disabled>Select existing workspace...</option>
           <option v-for="app in store.applications" :key="app.id" :value="app.id">
             {{ app.name }}
           </option>
@@ -562,60 +632,115 @@ async function reloadAfterConflict(): Promise<void> {
 
         <button type="button" class="btn btn-outline-primary btn-sm d-inline-flex align-items-center gap-1" @click="startNew()">
           <Plus :size="15" aria-hidden="true" />
-          <span>New Project</span>
+          <span>New Workspace</span>
         </button>
       </div>
-    </div>
+    </header>
 
     <div
       v-if="validationErrors.length > 0"
       ref="errorSummaryRef"
       tabindex="-1"
-      class="alert alert-danger"
+      class="alert alert-danger mb-0"
       role="alert"
     >
-      <h2 class="h6 mb-2">Please fix the following before saving:</h2>
-      <ul class="mb-0">
+      <h2 class="h6 mb-2 d-flex align-items-center gap-2">
+        <AlertCircle :size="16" aria-hidden="true" />
+        <span>Please fix the following before saving:</span>
+      </h2>
+      <ul class="mb-0 small">
         <li v-for="err in validationErrors" :key="err">{{ err }}</li>
       </ul>
     </div>
 
-    <div v-if="saveError" class="alert alert-danger d-flex flex-wrap justify-content-between align-items-center gap-2" role="alert">
+    <div v-if="saveError" class="alert alert-danger d-flex flex-wrap justify-content-between align-items-center gap-2 mb-0" role="alert">
       <span>{{ saveError }}</span>
       <button v-if="conflictOccurred" type="button" class="btn btn-light btn-sm" @click="reloadAfterConflict()">
         Reload Latest Config
       </button>
     </div>
 
-    <div v-if="discoveryMessage" class="alert" :class="`alert-${discoveryMessage.type}`" role="status">
+    <div v-if="discoveryMessage" class="alert mb-0" :class="`alert-${discoveryMessage.type}`" role="status">
       {{ discoveryMessage.text }}
     </div>
 
-    <form novalidate @submit.prevent="handleSubmit">
-      <div class="card mb-4">
+    <form novalidate class="d-flex flex-column gap-3" @submit.prevent="handleSubmit">
+      <div role="tablist" aria-label="Editor sections" class="dc-repo-tablist">
+        <button
+          type="button"
+          role="tab"
+          class="dc-repo-tab"
+          :class="{ 'is-selected': activeSection === 'details' }"
+          :aria-selected="activeSection === 'details'"
+          @click="activeSection = 'details'"
+        >
+          <Pencil :size="14" aria-hidden="true" />
+          <span>Project Details</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="dc-repo-tab"
+          :class="{ 'is-selected': activeSection === 'repositories' }"
+          :aria-selected="activeSection === 'repositories'"
+          @click="activeSection = 'repositories'"
+        >
+          <FolderGit2 :size="14" aria-hidden="true" />
+          <span>Repositories</span>
+          <span class="badge dc-count-badge">{{ draft.repositories.length }}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="dc-repo-tab"
+          :class="{ 'is-selected': activeSection === 'folders' }"
+          :aria-selected="activeSection === 'folders'"
+          @click="activeSection = 'folders'"
+        >
+          <Folder :size="14" aria-hidden="true" />
+          <span>Project Folders</span>
+          <span class="badge dc-count-badge">{{ draft.folders.length }}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="dc-repo-tab"
+          :class="{ 'is-selected': activeSection === 'environments' }"
+          :aria-selected="activeSection === 'environments'"
+          @click="activeSection = 'environments'"
+        >
+          <Layers :size="14" aria-hidden="true" />
+          <span>Environments &amp; Resources</span>
+          <span class="badge dc-count-badge">{{ draft.environments.length }}</span>
+        </button>
+      </div>
+
+      <div v-show="activeSection === 'details'" class="card">
         <div class="card-body">
-          <h2 class="h5 mb-3">Project Details</h2>
+          <h2 class="dc-section-heading mb-3">Project Details</h2>
           <div class="row g-3">
             <div class="col-md-6">
-              <label for="app-name" class="form-label">Project Name <span aria-hidden="true">*</span></label>
+              <label for="app-name" class="form-label small fw-semibold">Project Name <span class="text-danger" aria-hidden="true">*</span></label>
               <input
                 id="app-name"
                 v-model="draft.name"
                 type="text"
-                class="form-control"
+                class="form-control form-control-sm"
                 required
                 :aria-invalid="Boolean(appNameError) && validationErrors.length > 0"
               />
             </div>
             <div class="col-md-6">
-              <label for="app-tags" class="form-label">Tags (comma-separated)</label>
-              <input id="app-tags" v-model="tagsText" type="text" class="form-control" placeholder="web, internal, dotnet" />
+              <label for="app-tags" class="form-label small">Tags <span class="dc-optional-tag">(optional, comma-separated)</span></label>
+              <input id="app-tags" v-model="tagsText" type="text" class="form-control form-control-sm" placeholder="web, internal, dotnet" />
             </div>
             <div class="col-12">
-              <label for="app-root-path" class="form-label">
-                Project Root Folder <span v-if="rootPathRequired" aria-hidden="true">*</span>
+              <label for="app-root-path" class="form-label small fw-semibold">
+                Project Root Folder
+                <span v-if="rootPathRequired" class="text-danger" aria-hidden="true">*</span>
+                <span v-else class="dc-optional-tag">(optional)</span>
               </label>
-              <div class="input-group">
+              <div class="input-group input-group-sm">
                 <input
                   id="app-root-path"
                   v-model="draft.rootPath"
@@ -626,7 +751,7 @@ async function reloadAfterConflict(): Promise<void> {
                   placeholder="e.g. D:\Code\CompanyProject"
                 />
                 <button type="button" class="btn btn-outline-secondary d-inline-flex align-items-center gap-1" @click="browseProjectRoot()">
-                  <FolderOpen :size="15" aria-hidden="true" />
+                  <FolderOpen :size="14" aria-hidden="true" />
                   <span>Browse</span>
                 </button>
                 <button
@@ -635,7 +760,7 @@ async function reloadAfterConflict(): Promise<void> {
                   :disabled="discovering || !draft.rootPath.trim()"
                   @click="discoverFromRoot()"
                 >
-                  <FolderSearch :size="15" aria-hidden="true" />
+                  <FolderSearch :size="14" aria-hidden="true" />
                   <span>{{ discovering ? 'Discovering...' : isNewMode ? 'Discover Repositories' : 'Rediscover Repositories' }}</span>
                 </button>
               </div>
@@ -644,22 +769,22 @@ async function reloadAfterConflict(): Promise<void> {
               </div>
             </div>
             <div class="col-12">
-              <label for="app-desc" class="form-label">Description</label>
-              <input id="app-desc" v-model="draft.description" type="text" class="form-control" />
+              <label for="app-desc" class="form-label small">Description <span class="dc-optional-tag">(optional)</span></label>
+              <input id="app-desc" v-model="draft.description" type="text" class="form-control form-control-sm" />
             </div>
             <div class="col-12">
-              <label for="app-notes" class="form-label">Notes</label>
-              <textarea id="app-notes" v-model="draft.notes" rows="2" class="form-control" />
+              <label for="app-notes" class="form-label small">Notes <span class="dc-optional-tag">(optional)</span></label>
+              <textarea id="app-notes" v-model="draft.notes" rows="2" class="form-control form-control-sm" />
             </div>
           </div>
         </div>
       </div>
 
-      <div class="card mb-4">
+      <div v-show="activeSection === 'repositories'" class="card">
         <div class="card-body">
           <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
             <div>
-              <h2 class="h5 mb-0">Repositories</h2>
+              <h2 class="dc-section-heading">Repositories</h2>
               <p class="small text-body-secondary mb-0">
                 Add one or many repositories under this project. Only Name and Local Folder Path are required.
               </p>
@@ -670,124 +795,152 @@ async function reloadAfterConflict(): Promise<void> {
             </button>
           </div>
 
-          <p v-if="draft.repositories.length === 0" class="text-body-secondary mb-0">
-            No repositories added yet. Select a Project Root Folder above and click <strong>Discover Repositories</strong>, or click <strong>Add Repository</strong>.
+          <p v-if="draft.repositories.length === 0" class="text-body-secondary small mb-0">
+            No repositories added yet. Select a Project Root Folder in Project Details and click <strong>Discover Repositories</strong>, or click <strong>Add Repository</strong>.
           </p>
 
-          <div v-for="(repo, rIdx) in draft.repositories" :key="repo.id" class="border rounded p-3 mb-3 bg-body-tertiary">
-            <div class="d-flex justify-content-between align-items-center mb-2">
-              <strong>Repository #{{ rIdx + 1 }}</strong>
-              <button type="button" class="btn btn-outline-danger btn-sm" @click="removeRepository(rIdx)">Remove</button>
-            </div>
-
-            <div class="row g-2">
-              <div class="col-md-4">
-                <label :for="`repo-name-${repo.id}`" class="form-label small">Repository Name <span aria-hidden="true">*</span></label>
-                <input :id="`repo-name-${repo.id}`" v-model="repo.name" type="text" class="form-control form-control-sm" required placeholder="e.g. UI, API, MainRepo" />
-              </div>
-              <div class="col-md-3">
-                <label :for="`repo-type-${repo.id}`" class="form-label small">Type / Role (optional)</label>
-                <select :id="`repo-type-${repo.id}`" v-model="repo.type" class="form-select form-select-sm">
-                  <option value="">Unspecified</option>
-                  <option value="ui">UI</option>
-                  <option value="api">API</option>
-                  <option value="database">Database</option>
-                  <option value="worker">Worker</option>
-                  <option value="shared-library">Shared Library</option>
-                  <option value="other">Other</option>
-                  <option v-if="repo.type === 'backend'" value="backend">Backend (legacy)</option>
-                  <option v-if="repo.type === 'frontend'" value="frontend">Frontend (legacy)</option>
-                  <option v-if="repo.type === 'sql'" value="sql">SQL (legacy)</option>
-                  <option v-if="repo.type === 'shared'" value="shared">Shared (legacy)</option>
-                </select>
-              </div>
-              <div class="col-md-3">
-                <label :for="`repo-ide-${repo.id}`" class="form-label small">Default IDE (optional)</label>
-                <select :id="`repo-ide-${repo.id}`" v-model="repo.ide" class="form-select form-select-sm">
-                  <option value="">Not set</option>
-                  <option value="visualStudio">Visual Studio</option>
-                  <option value="vsCode">VS Code</option>
-                  <option value="ssms">SSMS</option>
-                  <option value="none">None</option>
-                </select>
-              </div>
-              <div class="col-md-2">
-                <label :for="`repo-branch-${repo.id}`" class="form-label small">Branch (optional)</label>
-                <input :id="`repo-branch-${repo.id}`" v-model="repo.defaultBranch" type="text" class="form-control form-control-sm" placeholder="main" />
-              </div>
-              <div class="col-md-6">
-                <label :for="`repo-path-${repo.id}`" class="form-label small">Local Folder Path <span aria-hidden="true">*</span></label>
-                <div class="input-group input-group-sm">
-                  <input
-                    :id="`repo-path-${repo.id}`"
-                    v-model="repo.localPath"
-                    type="text"
-                    class="form-control"
-                    required
-                    :placeholder="draft.rootPath ? `${draft.rootPath}\\... or relative subfolder` : 'e.g. D:\\Code\\Project\\UI'"
-                  />
-                  <button type="button" class="btn btn-outline-secondary d-inline-flex align-items-center gap-1" @click="browseRepoFolder(repo)">
-                    <FolderOpen :size="14" aria-hidden="true" />
-                    <span>Browse</span>
-                  </button>
-                </div>
-                <div
-                  v-if="draft.rootPath.trim() && repo.localPath.trim() && !isCandidateInsideRoot(draft.rootPath, repo.localPath)"
-                  class="text-danger small mt-1"
+          <div v-else class="d-flex flex-column gap-2">
+            <div v-for="(repo, rIdx) in draft.repositories" :key="repo.id" class="dc-subcard">
+              <div class="d-flex justify-content-between align-items-center gap-2">
+                <button
+                  type="button"
+                  class="dc-subcard-toggle"
+                  :aria-expanded="!collapsedRepoIds[repo.id]"
+                  @click="toggleRepoCollapsed(repo.id)"
                 >
-                  Path must stay inside the project root folder.
-                </div>
+                  <span class="d-flex align-items-center gap-2 min-w-0">
+                    <ChevronRight v-if="collapsedRepoIds[repo.id]" :size="15" aria-hidden="true" class="flex-shrink-0" />
+                    <ChevronDown v-else :size="15" aria-hidden="true" class="flex-shrink-0" />
+                    <strong class="text-truncate">{{ repo.name.trim() || `Repository #${rIdx + 1}` }}</strong>
+                    <span v-if="repo.type" class="badge text-bg-light border">{{ repo.type }}</span>
+                    <span v-if="repo.ide" class="small text-body-secondary">{{ repo.ide }}</span>
+                  </span>
+                </button>
+                <button type="button" class="btn btn-outline-danger btn-sm py-0 px-2 flex-shrink-0" @click="removeRepository(rIdx)">
+                  Remove
+                </button>
               </div>
-              <div class="col-md-6">
-                <label :for="`repo-gh-${repo.id}`" class="form-label small">GitHub URL (optional)</label>
-                <input :id="`repo-gh-${repo.id}`" v-model="repo.gitHubUrl" type="url" class="form-control form-control-sm" placeholder="https://github.com/org/repo" />
-              </div>
-            </div>
 
-            <div class="mt-3">
-              <div class="d-flex justify-content-between align-items-center mb-1">
-                <span class="small fw-semibold">Run Commands (optional)</span>
-                <button type="button" class="btn btn-outline-secondary btn-sm py-0" @click="addCommand(repo)">+ Command</button>
-              </div>
-              <div v-for="(cmd, cIdx) in repo.commands" :key="cmd.id" class="row g-2 align-items-end mb-2">
-                <div class="col-md-2">
-                  <label :for="`cmd-lbl-${cmd.id}`" class="form-label small mb-0">Label</label>
-                  <input :id="`cmd-lbl-${cmd.id}`" v-model="cmd.label" type="text" class="form-control form-control-sm" />
-                </div>
-                <div class="col-md-2">
-                  <label :for="`cmd-exe-${cmd.id}`" class="form-label small mb-0">Executable</label>
-                  <input :id="`cmd-exe-${cmd.id}`" v-model="cmd.executable" type="text" class="form-control form-control-sm" />
-                </div>
-                <div class="col-md-4">
-                  <label :for="`cmd-args-${cmd.id}`" class="form-label small mb-0">Arguments (space-separated)</label>
-                  <input
-                    :id="`cmd-args-${cmd.id}`"
-                    type="text"
-                    class="form-control form-control-sm"
-                    :value="cmd.arguments.join(' ')"
-                    @input="(e) => { cmd.arguments = (e.target as HTMLInputElement).value.trim().split(/\s+/).filter(Boolean); }"
-                  />
-                </div>
-                <div class="col-md-3">
-                  <label :for="`cmd-wd-${cmd.id}`" class="form-label small mb-0">Working Dir (optional)</label>
-                  <input
-                    :id="`cmd-wd-${cmd.id}`"
-                    v-model="cmd.workingDirectory"
-                    type="text"
-                    class="form-control form-control-sm"
-                    placeholder="Relative to repo root"
-                  />
-                  <div
-                    v-if="cmd.workingDirectory.trim() && (draft.rootPath.trim() || repo.localPath.trim()) && !isCandidateInsideRoot(draft.rootPath.trim() && repo.localPath.trim() ? resolvePathUnderRoot(draft.rootPath, repo.localPath) : repo.localPath.trim() || draft.rootPath.trim(), cmd.workingDirectory)"
-                    class="text-danger small mt-1"
-                  >
-                    Working directory must stay inside repository folder.
+              <div v-show="!collapsedRepoIds[repo.id]" class="mt-3 pt-2 border-top">
+                <div class="row g-2">
+                  <div class="col-md-4">
+                    <label :for="`repo-name-${repo.id}`" class="form-label small">Repository Name <span class="text-danger" aria-hidden="true">*</span></label>
+                    <input :id="`repo-name-${repo.id}`" v-model="repo.name" type="text" class="form-control form-control-sm" required placeholder="e.g. UI, API, MainRepo" />
+                  </div>
+                  <div class="col-md-3">
+                    <label :for="`repo-type-${repo.id}`" class="form-label small">Type / Role <span class="dc-optional-tag">(optional)</span></label>
+                    <select :id="`repo-type-${repo.id}`" v-model="repo.type" class="form-select form-select-sm">
+                      <option value="">Unspecified</option>
+                      <option value="ui">UI</option>
+                      <option value="api">API</option>
+                      <option value="database">Database</option>
+                      <option value="worker">Worker</option>
+                      <option value="shared-library">Shared Library</option>
+                      <option value="other">Other</option>
+                      <option v-if="repo.type === 'backend'" value="backend">Backend (legacy)</option>
+                      <option v-if="repo.type === 'frontend'" value="frontend">Frontend (legacy)</option>
+                      <option v-if="repo.type === 'sql'" value="sql">SQL (legacy)</option>
+                      <option v-if="repo.type === 'shared'" value="shared">Shared (legacy)</option>
+                    </select>
+                  </div>
+                  <div class="col-md-3">
+                    <label :for="`repo-ide-${repo.id}`" class="form-label small">Preferred IDE <span class="dc-optional-tag">(optional)</span></label>
+                    <select :id="`repo-ide-${repo.id}`" v-model="repo.ide" class="form-select form-select-sm">
+                      <option value="">Not set</option>
+                      <option value="visualStudio">Visual Studio{{ ideAvailabilitySuffix('visualStudio') }}</option>
+                      <option value="vsCode">VS Code{{ ideAvailabilitySuffix('vsCode') }}</option>
+                      <option value="ssms">SSMS{{ ideAvailabilitySuffix('ssms') }}</option>
+                      <option value="none">None</option>
+                      <option
+                        v-if="repo.ide && repo.ide !== 'none' && !isSupportedIde(repo.ide)"
+                        :value="repo.ide"
+                      >
+                        {{ repo.ide }} (custom)
+                      </option>
+                    </select>
+                    <div v-if="isConfiguredIdeUnavailable(repo.ide)" class="text-warning-emphasis small mt-1">
+                      {{ systemStore.getTool(repo.ide)?.note ?? 'Configured IDE is currently unavailable on this machine.' }}
+                    </div>
+                  </div>
+                  <div class="col-md-2">
+                    <label :for="`repo-branch-${repo.id}`" class="form-label small">Branch <span class="dc-optional-tag">(optional)</span></label>
+                    <input :id="`repo-branch-${repo.id}`" v-model="repo.defaultBranch" type="text" class="form-control form-control-sm" placeholder="main" />
+                  </div>
+                  <div class="col-md-6">
+                    <label :for="`repo-path-${repo.id}`" class="form-label small">Local Folder Path <span class="text-danger" aria-hidden="true">*</span></label>
+                    <div class="input-group input-group-sm">
+                      <input
+                        :id="`repo-path-${repo.id}`"
+                        v-model="repo.localPath"
+                        type="text"
+                        class="form-control"
+                        required
+                        :placeholder="draft.rootPath ? `${draft.rootPath}\\... or relative subfolder` : 'e.g. D:\\Code\\Project\\UI'"
+                      />
+                      <button type="button" class="btn btn-outline-secondary d-inline-flex align-items-center gap-1" @click="browseRepoFolder(repo)">
+                        <FolderOpen :size="14" aria-hidden="true" />
+                        <span>Browse</span>
+                      </button>
+                    </div>
+                    <div
+                      v-if="draft.rootPath.trim() && repo.localPath.trim() && !isCandidateInsideRoot(draft.rootPath, repo.localPath)"
+                      class="text-danger small mt-1"
+                    >
+                      Path must stay inside the project root folder.
+                    </div>
+                  </div>
+                  <div class="col-md-6">
+                    <label :for="`repo-gh-${repo.id}`" class="form-label small">GitHub URL <span class="dc-optional-tag">(optional)</span></label>
+                    <input :id="`repo-gh-${repo.id}`" v-model="repo.gitHubUrl" type="url" class="form-control form-control-sm" placeholder="https://github.com/org/repo" />
                   </div>
                 </div>
-                <div class="col-md-1">
-                  <button type="button" class="btn btn-outline-danger btn-sm w-100" aria-label="Remove command" @click="repo.commands.splice(cIdx, 1)">
-                    ×
-                  </button>
+
+                <div class="mt-3 pt-2 border-top">
+                  <div class="d-flex justify-content-between align-items-center mb-1">
+                    <span class="small fw-semibold">Run Commands <span class="dc-optional-tag">(optional)</span></span>
+                    <button type="button" class="btn btn-outline-secondary btn-sm py-0" @click="addCommand(repo)">+ Command</button>
+                  </div>
+                  <div v-for="(cmd, cIdx) in repo.commands" :key="cmd.id" class="row g-2 align-items-end mb-2">
+                    <div class="col-md-2">
+                      <label :for="`cmd-lbl-${cmd.id}`" class="form-label small mb-0">Label</label>
+                      <input :id="`cmd-lbl-${cmd.id}`" v-model="cmd.label" type="text" class="form-control form-control-sm" />
+                    </div>
+                    <div class="col-md-2">
+                      <label :for="`cmd-exe-${cmd.id}`" class="form-label small mb-0">Executable</label>
+                      <input :id="`cmd-exe-${cmd.id}`" v-model="cmd.executable" type="text" class="form-control form-control-sm" />
+                    </div>
+                    <div class="col-md-4">
+                      <label :for="`cmd-args-${cmd.id}`" class="form-label small mb-0">Arguments (space-separated)</label>
+                      <input
+                        :id="`cmd-args-${cmd.id}`"
+                        type="text"
+                        class="form-control form-control-sm"
+                        :value="cmd.arguments.join(' ')"
+                        @input="(e) => { cmd.arguments = (e.target as HTMLInputElement).value.trim().split(/\s+/).filter(Boolean); }"
+                      />
+                    </div>
+                    <div class="col-md-3">
+                      <label :for="`cmd-wd-${cmd.id}`" class="form-label small mb-0">Working Dir <span class="dc-optional-tag">(optional)</span></label>
+                      <input
+                        :id="`cmd-wd-${cmd.id}`"
+                        v-model="cmd.workingDirectory"
+                        type="text"
+                        class="form-control form-control-sm"
+                        placeholder="Relative to repo root"
+                      />
+                      <div
+                        v-if="cmd.workingDirectory.trim() && (draft.rootPath.trim() || repo.localPath.trim()) && !isCandidateInsideRoot(draft.rootPath.trim() && repo.localPath.trim() ? resolvePathUnderRoot(draft.rootPath, repo.localPath) : repo.localPath.trim() || draft.rootPath.trim(), cmd.workingDirectory)"
+                        class="text-danger small mt-1"
+                      >
+                        Working directory must stay inside repository folder.
+                      </div>
+                    </div>
+                    <div class="col-md-1">
+                      <button type="button" class="btn btn-outline-danger btn-sm w-100" aria-label="Remove command" @click="repo.commands.splice(cIdx, 1)">
+                        ×
+                      </button>
+                    </div>
+                  </div>
                 </div>
               </div>
             </div>
@@ -795,11 +948,11 @@ async function reloadAfterConflict(): Promise<void> {
         </div>
       </div>
 
-      <div class="card mb-4">
+      <div v-show="activeSection === 'folders'" class="card">
         <div class="card-body">
           <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
             <div>
-              <h2 class="h5 mb-0">Project Folders &amp; Resources (optional)</h2>
+              <h2 class="dc-section-heading">Project Folders &amp; Resources <span class="dc-optional-tag">(optional)</span></h2>
               <p class="small text-body-secondary mb-0">
                 Non-repository folders under the project root (such as Documentation, Scripts, or Config).
               </p>
@@ -810,14 +963,14 @@ async function reloadAfterConflict(): Promise<void> {
             </button>
           </div>
 
-          <p v-if="draft.folders.length === 0" class="text-body-secondary mb-0">
+          <p v-if="draft.folders.length === 0" class="text-body-secondary small mb-0">
             No extra project folders configured.
           </p>
 
-          <div v-for="(folder, fIdx) in draft.folders" :key="folder.id" class="border rounded p-3 mb-2 bg-body-tertiary">
+          <div v-for="(folder, fIdx) in draft.folders" :key="folder.id" class="dc-subcard mb-2">
             <div class="row g-2 align-items-end">
               <div class="col-md-3">
-                <label :for="`pf-name-${folder.id}`" class="form-label small mb-0">Name <span aria-hidden="true">*</span></label>
+                <label :for="`pf-name-${folder.id}`" class="form-label small mb-0">Name <span class="text-danger" aria-hidden="true">*</span></label>
                 <input :id="`pf-name-${folder.id}`" v-model="folder.name" type="text" class="form-control form-control-sm" placeholder="e.g. Documentation" />
               </div>
               <div class="col-md-2">
@@ -831,10 +984,10 @@ async function reloadAfterConflict(): Promise<void> {
                 </select>
               </div>
               <div class="col-md-4">
-                <label :for="`pf-path-${folder.id}`" class="form-label small mb-0">Local Folder Path <span aria-hidden="true">*</span></label>
+                <label :for="`pf-path-${folder.id}`" class="form-label small mb-0">Local Folder Path <span class="text-danger" aria-hidden="true">*</span></label>
                 <div class="input-group input-group-sm">
                   <input :id="`pf-path-${folder.id}`" v-model="folder.localPath" type="text" class="form-control" />
-                  <button type="button" class="btn btn-outline-secondary" @click="browseProjectFolder(folder)">
+                  <button type="button" class="btn btn-outline-secondary" aria-label="Browse folder" @click="browseProjectFolder(folder)">
                     <FolderOpen :size="14" aria-hidden="true" />
                   </button>
                 </div>
@@ -846,7 +999,7 @@ async function reloadAfterConflict(): Promise<void> {
                 </div>
               </div>
               <div class="col-md-2">
-                <label :for="`pf-notes-${folder.id}`" class="form-label small mb-0">Notes</label>
+                <label :for="`pf-notes-${folder.id}`" class="form-label small mb-0">Notes <span class="dc-optional-tag">(optional)</span></label>
                 <input :id="`pf-notes-${folder.id}`" v-model="folder.notes" type="text" class="form-control form-control-sm" />
               </div>
               <div class="col-md-1 text-end">
@@ -859,128 +1012,163 @@ async function reloadAfterConflict(): Promise<void> {
         </div>
       </div>
 
-      <div class="card mb-4">
+      <div v-show="activeSection === 'environments'" class="card">
         <div class="card-body">
           <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
-            <h2 class="h5 mb-0">Environments &amp; Resources</h2>
-            <button type="button" class="btn btn-outline-primary btn-sm" @click="addEnvironment()">+ Environment</button>
+            <h2 class="dc-section-heading">Environments &amp; Resources</h2>
+            <button type="button" class="btn btn-outline-primary btn-sm d-inline-flex align-items-center gap-1" @click="addEnvironment()">
+              <Plus :size="15" aria-hidden="true" />
+              <span>Add Environment</span>
+            </button>
           </div>
 
-          <div v-for="(env, eIdx) in draft.environments" :key="env.id" class="border rounded p-3 mb-3">
-            <div class="row g-2 align-items-end mb-3">
-              <div class="col-md-4">
-                <label :for="`env-name-${env.id}`" class="form-label small">Environment Name</label>
-                <input :id="`env-name-${env.id}`" v-model="env.name" type="text" class="form-control form-control-sm" />
-              </div>
-              <div class="col-md-2">
-                <label :for="`env-order-${env.id}`" class="form-label small">Order</label>
-                <input :id="`env-order-${env.id}`" v-model.number="env.order" type="number" class="form-control form-control-sm" />
-              </div>
-              <div class="col-md-4">
-                <div class="form-check">
-                  <input :id="`env-prod-${env.id}`" v-model="env.isProduction" type="checkbox" class="form-check-input" />
-                  <label :for="`env-prod-${env.id}`" class="form-check-label small text-danger fw-semibold">
-                    Production environment
-                  </label>
-                </div>
-              </div>
-              <div class="col-md-2 text-end">
-                <button type="button" class="btn btn-outline-danger btn-sm" @click="removeEnvironment(eIdx)">Remove Env</button>
-              </div>
+          <p v-if="draft.environments.length === 0" class="small text-body-secondary mb-0">
+            No environments configured. Click <strong>Add Environment</strong> to add DEV, QA, PROD, or custom environments.
+          </p>
+
+          <template v-else>
+            <div role="tablist" aria-label="Edit environments" class="dc-env-tablist mb-3">
+              <button
+                v-for="env in draft.environments"
+                :key="env.id"
+                type="button"
+                role="tab"
+                class="dc-env-pill"
+                :class="{ 'is-selected': activeEnvId === env.id, 'is-prod': env.isProduction }"
+                :aria-selected="activeEnvId === env.id"
+                @click="activeEnvId = env.id"
+              >
+                <span class="dc-env-dot" :class="env.isProduction ? 'is-prod' : 'is-nonprod'" aria-hidden="true" />
+                <span>{{ env.name.trim() || 'Unnamed' }}</span>
+                <span class="badge dc-count-badge">{{ env.resources.length }}</span>
+              </button>
             </div>
 
-            <div class="d-flex flex-wrap gap-1 mb-2">
-              <button type="button" class="btn btn-outline-secondary btn-sm py-0" @click="addResource(env, 'url')">+ URL</button>
-              <button type="button" class="btn btn-outline-secondary btn-sm py-0" @click="addResource(env, 'sql')">+ SQL</button>
-              <button type="button" class="btn btn-outline-secondary btn-sm py-0" @click="addResource(env, 'server')">+ Server</button>
-              <button type="button" class="btn btn-outline-secondary btn-sm py-0" @click="addResource(env, 'folder')">+ Folder</button>
-              <button type="button" class="btn btn-outline-secondary btn-sm py-0" @click="addResource(env, 'cloud')">+ Cloud</button>
-              <button type="button" class="btn btn-outline-secondary btn-sm py-0" @click="addResource(env, 'other')">+ Other</button>
-            </div>
-
-            <div v-for="(res, resIdx) in env.resources" :key="res.id" class="border rounded p-2 mb-2 bg-body-tertiary">
-              <div class="row g-2 align-items-end mb-2">
-                <div class="col-md-3">
-                  <label :for="`res-kind-${res.id}`" class="form-label small mb-0">Kind</label>
-                  <select
-                    :id="`res-kind-${res.id}`"
-                    class="form-select form-select-sm"
-                    :value="res.kind"
-                    @change="(e) => changeResourceKind(res, (e.target as HTMLSelectElement).value as ResourceKind)"
-                  >
-                    <option value="url">url</option>
-                    <option value="sql">sql</option>
-                    <option value="server">server</option>
-                    <option value="folder">folder</option>
-                    <option value="cloud">cloud</option>
-                    <option value="other">other</option>
-                  </select>
-                </div>
-                <div class="col-md-7">
-                  <label :for="`res-label-${res.id}`" class="form-label small mb-0">Label</label>
-                  <input :id="`res-label-${res.id}`" v-model="res.label" type="text" class="form-control form-control-sm" />
-                </div>
-                <div class="col-md-2 text-end">
-                  <button type="button" class="btn btn-outline-danger btn-sm" @click="removeResource(env, resIdx)">Remove</button>
-                </div>
-              </div>
-
-              <div class="row g-2">
-                <div v-for="(_, fKey) in res.fields" :key="fKey" class="col-md-6">
-                  <div class="d-flex justify-content-between align-items-center">
-                    <label :for="`res-f-${res.id}-${fKey}`" class="form-label small mb-0">{{ fKey }}</label>
-                    <button
-                      type="button"
-                      class="btn btn-link btn-sm text-danger p-0 text-decoration-none"
-                      @click="removeField(res, String(fKey))"
-                    >
-                      remove
-                    </button>
-                  </div>
-                  <input
-                    :id="`res-f-${res.id}-${fKey}`"
-                    v-model="res.fields[fKey]"
-                    type="text"
-                    class="form-control form-control-sm"
-                  />
-                </div>
-              </div>
-
-              <div class="row g-2 align-items-end mt-1">
+            <div
+              v-for="(env, eIdx) in draft.environments"
+              v-show="activeEnvId === env.id"
+              :key="env.id"
+              class="dc-subcard"
+            >
+              <div class="row g-2 align-items-end mb-3">
                 <div class="col-md-4">
-                  <label :for="`cf-k-${res.id}`" class="form-label small mb-0">Custom Field Key</label>
-                  <input :id="`cf-k-${res.id}`" v-model="customFieldKey[res.id]" type="text" class="form-control form-control-sm" placeholder="e.g. teamChannel" />
-                </div>
-                <div class="col-md-6">
-                  <label :for="`cf-v-${res.id}`" class="form-label small mb-0">Value</label>
-                  <input :id="`cf-v-${res.id}`" v-model="customFieldVal[res.id]" type="text" class="form-control form-control-sm" />
+                  <label :for="`env-name-${env.id}`" class="form-label small">Environment Name <span class="text-danger" aria-hidden="true">*</span></label>
+                  <input :id="`env-name-${env.id}`" v-model="env.name" type="text" class="form-control form-control-sm" />
                 </div>
                 <div class="col-md-2">
-                  <button type="button" class="btn btn-outline-secondary btn-sm w-100" @click="addCustomField(res)">Add Field</button>
+                  <label :for="`env-order-${env.id}`" class="form-label small">Order</label>
+                  <input :id="`env-order-${env.id}`" v-model.number="env.order" type="number" class="form-control form-control-sm" />
+                </div>
+                <div class="col-md-4">
+                  <div class="form-check">
+                    <input :id="`env-prod-${env.id}`" v-model="env.isProduction" type="checkbox" class="form-check-input" />
+                    <label :for="`env-prod-${env.id}`" class="form-check-label small text-danger fw-semibold">
+                      Production environment
+                    </label>
+                  </div>
+                </div>
+                <div class="col-md-2 text-end">
+                  <button type="button" class="btn btn-outline-danger btn-sm" @click="removeEnvironment(eIdx)">Remove Env</button>
+                </div>
+              </div>
+
+              <div class="d-flex flex-wrap gap-1 mb-3">
+                <button type="button" class="btn btn-outline-secondary btn-sm py-0" @click="addResource(env, 'url')">+ URL</button>
+                <button type="button" class="btn btn-outline-secondary btn-sm py-0" @click="addResource(env, 'sql')">+ SQL</button>
+                <button type="button" class="btn btn-outline-secondary btn-sm py-0" @click="addResource(env, 'server')">+ Server</button>
+                <button type="button" class="btn btn-outline-secondary btn-sm py-0" @click="addResource(env, 'folder')">+ Folder</button>
+                <button type="button" class="btn btn-outline-secondary btn-sm py-0" @click="addResource(env, 'cloud')">+ Cloud</button>
+                <button type="button" class="btn btn-outline-secondary btn-sm py-0" @click="addResource(env, 'other')">+ Other</button>
+              </div>
+
+              <p v-if="env.resources.length === 0" class="small text-body-secondary mb-0">
+                No resources in this environment yet. Use the buttons above to add URLs, SQL servers, hosts, or folders.
+              </p>
+
+              <div v-for="(res, resIdx) in env.resources" :key="res.id" class="border rounded p-3 mb-2 bg-body">
+                <div class="row g-2 align-items-end mb-2">
+                  <div class="col-md-3">
+                    <label :for="`res-kind-${res.id}`" class="form-label small mb-0">Kind</label>
+                    <select
+                      :id="`res-kind-${res.id}`"
+                      class="form-select form-select-sm"
+                      :value="res.kind"
+                      @change="(e) => changeResourceKind(res, (e.target as HTMLSelectElement).value as ResourceKind)"
+                    >
+                      <option value="url">url</option>
+                      <option value="sql">sql</option>
+                      <option value="server">server</option>
+                      <option value="folder">folder</option>
+                      <option value="cloud">cloud</option>
+                      <option value="other">other</option>
+                    </select>
+                  </div>
+                  <div class="col-md-7">
+                    <label :for="`res-label-${res.id}`" class="form-label small mb-0">Label <span class="text-danger" aria-hidden="true">*</span></label>
+                    <input :id="`res-label-${res.id}`" v-model="res.label" type="text" class="form-control form-control-sm" />
+                  </div>
+                  <div class="col-md-2 text-end">
+                    <button type="button" class="btn btn-outline-danger btn-sm" @click="removeResource(env, resIdx)">Remove</button>
+                  </div>
+                </div>
+
+                <div class="row g-2">
+                  <div v-for="(_, fKey) in res.fields" :key="fKey" class="col-md-6">
+                    <div class="d-flex justify-content-between align-items-center">
+                      <label :for="`res-f-${res.id}-${fKey}`" class="form-label small mb-0">{{ fKey }}</label>
+                      <button
+                        type="button"
+                        class="btn btn-link btn-sm text-danger p-0 text-decoration-none"
+                        @click="removeField(res, String(fKey))"
+                      >
+                        remove
+                      </button>
+                    </div>
+                    <input
+                      :id="`res-f-${res.id}-${fKey}`"
+                      v-model="res.fields[fKey]"
+                      type="text"
+                      class="form-control form-control-sm"
+                    />
+                  </div>
+                </div>
+
+                <div class="row g-2 align-items-end mt-2 pt-2 border-top">
+                  <div class="col-md-4">
+                    <label :for="`cf-k-${res.id}`" class="form-label small mb-0">Custom Field Key</label>
+                    <input :id="`cf-k-${res.id}`" v-model="customFieldKey[res.id]" type="text" class="form-control form-control-sm" placeholder="e.g. teamChannel" />
+                  </div>
+                  <div class="col-md-6">
+                    <label :for="`cf-v-${res.id}`" class="form-label small mb-0">Value</label>
+                    <input :id="`cf-v-${res.id}`" v-model="customFieldVal[res.id]" type="text" class="form-control form-control-sm" />
+                  </div>
+                  <div class="col-md-2">
+                    <button type="button" class="btn btn-outline-secondary btn-sm w-100" @click="addCustomField(res)">Add Field</button>
+                  </div>
                 </div>
               </div>
             </div>
-          </div>
+          </template>
         </div>
       </div>
 
-      <div class="d-flex flex-wrap justify-content-between gap-2">
+      <div class="dc-compact-card d-flex flex-wrap justify-content-between align-items-center gap-2">
         <button
           v-if="!isNewMode"
           type="button"
-          class="btn btn-outline-danger d-inline-flex align-items-center gap-1"
+          class="btn btn-outline-danger btn-sm d-inline-flex align-items-center gap-1"
           :disabled="store.saving"
           @click="deleteDialogOpen = true"
         >
-          <Trash2 :size="16" aria-hidden="true" />
+          <Trash2 :size="15" aria-hidden="true" />
           <span>Delete Project</span>
         </button>
         <span v-else />
 
         <div class="d-flex gap-2">
-          <button type="button" class="btn btn-outline-secondary" @click="router.push('/')">Cancel</button>
-          <button type="submit" class="btn btn-primary d-inline-flex align-items-center gap-1" :disabled="store.saving">
-            <Save :size="16" aria-hidden="true" />
+          <button type="button" class="btn btn-outline-secondary btn-sm" @click="router.push('/')">Cancel</button>
+          <button type="submit" class="btn btn-primary btn-sm d-inline-flex align-items-center gap-1" :disabled="store.saving">
+            <Save :size="15" aria-hidden="true" />
             <span>{{ store.saving ? 'Saving...' : 'Save Project' }}</span>
           </button>
         </div>

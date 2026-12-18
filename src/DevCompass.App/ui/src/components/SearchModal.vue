@@ -18,7 +18,9 @@ const store = useCompassStore();
 const router = useRouter();
 const dialogRef = ref<HTMLDialogElement | null>(null);
 const inputRef = ref<HTMLInputElement | null>(null);
+const listRef = ref<HTMLUListElement | null>(null);
 const query = ref('');
+const activeIndex = ref(0);
 
 const results = computed<SearchResultItem[]>(() => {
   const q = query.value.trim().toLowerCase();
@@ -31,7 +33,7 @@ const results = computed<SearchResultItem[]>(() => {
         key: `app:${app.id}`,
         category: 'Project',
         title: app.name,
-        subtitle: app.description || app.rootPath || (app.tags.length ? app.tags.join(', ') : 'Project'),
+        subtitle: app.description || app.rootPath || (app.tags.length ? app.tags.join(', ') : 'Workspace'),
         appId: app.id
       });
     }
@@ -43,8 +45,8 @@ const results = computed<SearchResultItem[]>(() => {
         items.push({
           key: `repo:${app.id}:${repo.id}`,
           category: 'Repository',
-          title: `${app.name} — ${repo.name}`,
-          subtitle: `${repo.type || 'repository'}${effectivePath ? ` • ${effectivePath}` : ''}`,
+          title: repo.name,
+          subtitle: `${app.name}${repo.type ? ` • ${repo.type}` : ''}${effectivePath ? ` • ${effectivePath}` : ''}`,
           appId: app.id
         });
       }
@@ -57,8 +59,8 @@ const results = computed<SearchResultItem[]>(() => {
         items.push({
           key: `folder:${app.id}:${folder.id}`,
           category: 'Folder',
-          title: `${app.name} — ${folder.name}`,
-          subtitle: `${folder.kind || 'folder'}${effectiveFolderPath ? ` • ${effectiveFolderPath}` : ''}`,
+          title: folder.name,
+          subtitle: `${app.name} • ${folder.kind || 'folder'}${effectiveFolderPath ? ` • ${effectiveFolderPath}` : ''}`,
           appId: app.id
         });
       }
@@ -75,8 +77,8 @@ const results = computed<SearchResultItem[]>(() => {
           items.push({
             key: `res:${app.id}:${env.id}:${res.id}`,
             category: 'Resource',
-            title: `${app.name} (${env.name}) — ${res.label}`,
-            subtitle: `${res.kind}: ${summaryField}`,
+            title: res.label,
+            subtitle: `${app.name} (${env.name}) • ${res.kind}: ${summaryField}`,
             appId: app.id,
             envId: env.id
           });
@@ -88,6 +90,23 @@ const results = computed<SearchResultItem[]>(() => {
   return items.slice(0, 30);
 });
 
+const activeOptionId = computed(() => {
+  const item = results.value[activeIndex.value];
+  return item ? `dc-search-opt-${activeIndex.value}` : undefined;
+});
+
+watch(results, (next) => {
+  if (next.length === 0) {
+    activeIndex.value = 0;
+  } else if (activeIndex.value >= next.length) {
+    activeIndex.value = 0;
+  }
+});
+
+watch(query, () => {
+  activeIndex.value = 0;
+});
+
 watch(
   () => store.searchOpen,
   async (open) => {
@@ -96,6 +115,7 @@ watch(
 
     if (open) {
       query.value = '';
+      activeIndex.value = 0;
       if (!dialog.open) {
         dialog.showModal();
       }
@@ -119,7 +139,44 @@ async function selectResult(item: SearchResultItem): Promise<void> {
   }
 }
 
-function handleKeydown(event: KeyboardEvent): void {
+function scrollActiveIntoView(): void {
+  void nextTick(() => {
+    const opt = listRef.value?.querySelector(`#dc-search-opt-${activeIndex.value}`);
+    if (opt instanceof HTMLElement) {
+      opt.scrollIntoView({ block: 'nearest' });
+    }
+  });
+}
+
+function handleInputKeydown(event: KeyboardEvent): void {
+  if (results.value.length === 0) return;
+
+  if (event.key === 'ArrowDown') {
+    event.preventDefault();
+    activeIndex.value = (activeIndex.value + 1) % results.value.length;
+    scrollActiveIntoView();
+  } else if (event.key === 'ArrowUp') {
+    event.preventDefault();
+    activeIndex.value = (activeIndex.value - 1 + results.value.length) % results.value.length;
+    scrollActiveIntoView();
+  } else if (event.key === 'Home') {
+    event.preventDefault();
+    activeIndex.value = 0;
+    scrollActiveIntoView();
+  } else if (event.key === 'End') {
+    event.preventDefault();
+    activeIndex.value = results.value.length - 1;
+    scrollActiveIntoView();
+  } else if (event.key === 'Enter') {
+    const selected = results.value[activeIndex.value];
+    if (selected) {
+      event.preventDefault();
+      void selectResult(selected);
+    }
+  }
+}
+
+function handleGlobalKeydown(event: KeyboardEvent): void {
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
     event.preventDefault();
     store.searchOpen = !store.searchOpen;
@@ -127,11 +184,11 @@ function handleKeydown(event: KeyboardEvent): void {
 }
 
 onMounted(() => {
-  window.addEventListener('keydown', handleKeydown);
+  window.addEventListener('keydown', handleGlobalKeydown);
 });
 
 onUnmounted(() => {
-  window.removeEventListener('keydown', handleKeydown);
+  window.removeEventListener('keydown', handleGlobalKeydown);
 });
 </script>
 
@@ -144,8 +201,8 @@ onUnmounted(() => {
   >
     <div class="p-3 border-bottom d-flex align-items-center justify-content-between gap-2">
       <div class="d-flex align-items-center gap-2">
-        <Search :size="18" aria-hidden="true" />
-        <h2 id="global-search-title" class="h5 mb-0">Search Applications, Repositories &amp; Resources</h2>
+        <Search :size="18" aria-hidden="true" class="dc-pane-icon" />
+        <h2 id="global-search-title" class="h6 mb-0">Search Workspaces, Repositories &amp; Resources</h2>
       </div>
       <button type="button" class="btn-close" aria-label="Close search" @click="closeModal()" />
     </div>
@@ -159,36 +216,68 @@ onUnmounted(() => {
           v-model="query"
           type="search"
           class="form-control"
-          placeholder="Type app name, server, database, URL, or repo path..."
+          placeholder="Type project name, repository, server, database, URL, or path..."
+          role="combobox"
+          aria-autocomplete="list"
+          :aria-expanded="results.length > 0"
+          aria-controls="global-search-listbox"
+          :aria-activedescendant="activeOptionId"
           autocorrect="off"
           autocapitalize="none"
           spellcheck="false"
+          @keydown="handleInputKeydown"
         />
       </search>
 
-      <div class="mt-3 overflow-auto" style="max-block-size: 55dvh">
-        <p v-if="results.length === 0" class="text-body-secondary mb-0">
-          No matching applications, repositories, or resources found.
+      <div class="mt-3 overflow-auto" style="max-block-size: 52dvh">
+        <p v-if="results.length === 0" class="text-body-secondary small mb-0 p-2">
+          No matching workspaces, repositories, folders, or resources found.
         </p>
-        <ul v-else class="list-group">
-          <li v-for="item in results" :key="item.key" class="list-group-item p-0">
+        <ul
+          v-else
+          id="global-search-listbox"
+          ref="listRef"
+          role="listbox"
+          aria-label="Search results"
+          class="dc-search-list"
+        >
+          <li
+            v-for="(item, idx) in results"
+            :id="`dc-search-opt-${idx}`"
+            :key="item.key"
+            role="option"
+            :aria-selected="idx === activeIndex"
+          >
             <button
               type="button"
-              class="btn btn-link text-start text-decoration-none w-100 p-2 d-flex align-items-start gap-2"
+              class="dc-search-option"
+              :class="{ 'is-active': idx === activeIndex }"
+              @mouseenter="activeIndex = idx"
               @click="selectResult(item)"
             >
-              <Layers v-if="item.category === 'Project'" :size="16" aria-hidden="true" class="mt-1 flex-shrink-0" />
-              <FolderGit2 v-else-if="item.category === 'Repository'" :size="16" aria-hidden="true" class="mt-1 flex-shrink-0" />
-              <Folder v-else-if="item.category === 'Folder'" :size="16" aria-hidden="true" class="mt-1 flex-shrink-0" />
-              <Server v-else :size="16" aria-hidden="true" class="mt-1 flex-shrink-0" />
-              <span class="flex-grow-1">
-                <span class="d-block fw-semibold text-body">{{ item.title }}</span>
-                <span class="d-block small text-body-secondary">{{ item.category }} • {{ item.subtitle }}</span>
+              <Layers v-if="item.category === 'Project'" :size="16" aria-hidden="true" class="mt-1 flex-shrink-0 dc-pane-icon" />
+              <FolderGit2 v-else-if="item.category === 'Repository'" :size="16" aria-hidden="true" class="mt-1 flex-shrink-0 text-primary" />
+              <Folder v-else-if="item.category === 'Folder'" :size="16" aria-hidden="true" class="mt-1 flex-shrink-0 text-warning" />
+              <Server v-else :size="16" aria-hidden="true" class="mt-1 flex-shrink-0 text-success" />
+
+              <span class="flex-grow-1 min-w-0">
+                <span class="d-flex align-items-center justify-content-between gap-2">
+                  <span class="fw-semibold text-truncate">{{ item.title }}</span>
+                  <span class="dc-search-category-badge">{{ item.category }}</span>
+                </span>
+                <span class="d-block small text-body-secondary text-truncate">{{ item.subtitle }}</span>
               </span>
             </button>
           </li>
         </ul>
       </div>
+    </div>
+
+    <div class="dc-search-footer">
+      <span>{{ results.length }} result{{ results.length === 1 ? '' : 's' }}</span>
+      <span class="d-none d-sm-inline">
+        <kbd>↑</kbd> <kbd>↓</kbd> Navigate · <kbd>Enter</kbd> Open · <kbd>Esc</kbd> Close
+      </span>
     </div>
   </dialog>
 </template>

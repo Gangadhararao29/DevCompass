@@ -175,6 +175,13 @@ public sealed class LaunchServiceTests : IDisposable
         // Visual Studio opens .sln inside repo.
         await service.ExecuteAsync("visualStudio", new LaunchActionRequest("app-1", RepositoryId: "repo-1"));
         Assert.Equal([Path.Combine(_repoDir, "Sample.sln")], spy.Started[^1].ArgumentList);
+
+        // SSMS opens repository .sql file when launched at repository level.
+        var sqlFile = Path.Combine(_repoDir, "init.sql");
+        File.WriteAllText(sqlFile, "SELECT 1;");
+        var repoSsmsResult = await service.ExecuteAsync("ssms", new LaunchActionRequest("app-1", RepositoryId: "repo-1"));
+        Assert.True(repoSsmsResult.Launched);
+        Assert.Equal([sqlFile], spy.Started[^1].ArgumentList);
     }
 
     [Fact]

@@ -20,6 +20,92 @@ public static class DiscoveryEndpoints
 {
     public static void MapDiscoveryEndpoints(this WebApplication app)
     {
+        app.MapGet("/api/repositories/{id}/readme", async (
+            string id,
+            string? path,
+            StorageService storage,
+            RepositoryReadmeService readmeService,
+            CancellationToken ct) =>
+        {
+            var configResult = await storage.GetConfigAsync(ct).ConfigureAwait(false);
+            if (configResult.IsCorrupt || configResult.Config is null)
+            {
+                return Results.Problem(
+                    statusCode: StatusCodes.Status409Conflict,
+                    title: "Configuration is corrupt",
+                    detail: "Restore config.json from backup before reading repository documentation.");
+            }
+
+            var match = configResult.Config.Applications
+                .SelectMany(a => a.Repositories.Select(r => (App: a, Repo: r)))
+                .FirstOrDefault(x => string.Equals(x.Repo.Id, id, StringComparison.OrdinalIgnoreCase));
+
+            if (match.Repo is null)
+            {
+                return Results.Problem(
+                    statusCode: StatusCodes.Status404NotFound,
+                    title: "Repository not found",
+                    detail: $"Repository '{id}' was not found.");
+            }
+
+            var state = await storage.GetStateAsync(ct).ConfigureAwait(false);
+            try
+            {
+                var readme = await readmeService.GetReadmeAsync(match.App, match.Repo, state, path, ct).ConfigureAwait(false);
+                return Results.Ok(readme);
+            }
+            catch (ReadmeAccessException ex)
+            {
+                return Results.Problem(
+                    statusCode: ex.StatusCode,
+                    title: ex.Title,
+                    detail: ex.Message);
+            }
+        });
+
+        app.MapGet("/api/repositories/{id}/readme-asset", async (
+            string id,
+            string? path,
+            StorageService storage,
+            RepositoryReadmeService readmeService,
+            CancellationToken ct) =>
+        {
+            var configResult = await storage.GetConfigAsync(ct).ConfigureAwait(false);
+            if (configResult.IsCorrupt || configResult.Config is null)
+            {
+                return Results.Problem(
+                    statusCode: StatusCodes.Status409Conflict,
+                    title: "Configuration is corrupt",
+                    detail: "Restore config.json from backup before loading repository assets.");
+            }
+
+            var match = configResult.Config.Applications
+                .SelectMany(a => a.Repositories.Select(r => (App: a, Repo: r)))
+                .FirstOrDefault(x => string.Equals(x.Repo.Id, id, StringComparison.OrdinalIgnoreCase));
+
+            if (match.Repo is null)
+            {
+                return Results.Problem(
+                    statusCode: StatusCodes.Status404NotFound,
+                    title: "Repository not found",
+                    detail: $"Repository '{id}' was not found.");
+            }
+
+            var state = await storage.GetStateAsync(ct).ConfigureAwait(false);
+            try
+            {
+                var asset = await readmeService.GetRelativeAssetAsync(match.App, match.Repo, state, path, ct).ConfigureAwait(false);
+                return Results.File(asset.Bytes, asset.ContentType);
+            }
+            catch (ReadmeAccessException ex)
+            {
+                return Results.Problem(
+                    statusCode: ex.StatusCode,
+                    title: ex.Title,
+                    detail: ex.Message);
+            }
+        });
+
         app.MapPost("/api/repositories/{id}/scan", async (
             string id,
             StorageService storage,

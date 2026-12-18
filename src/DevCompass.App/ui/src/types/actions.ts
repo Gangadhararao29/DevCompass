@@ -152,6 +152,17 @@ export interface RunOutputLine {
   text: string;
 }
 
+export interface RepositoryReadmeResponse {
+  repositoryId: string;
+  repositoryName: string;
+  fileName: string;
+  relativePath: string;
+  sizeBytes: number;
+  lastModifiedUtc: string;
+  isEmpty: boolean;
+  content: string;
+}
+
 export interface CommandApprovalDetails {
   approvalHash: string;
   executable: string;

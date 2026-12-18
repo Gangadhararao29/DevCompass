@@ -9,6 +9,7 @@ import {
   type ApplicationRecord,
   type BackupEntry,
   type EnvironmentRecord,
+  type RepoIde,
   type RepositoryRecord,
   type UserState
 } from '../types/config';
@@ -217,6 +218,22 @@ export const useCompassStore = defineStore('compass', () => {
     } finally {
       saving.value = false;
     }
+  }
+
+  async function setRepositoryIde(
+    appId: string,
+    repoId: string,
+    ide: RepoIde | string
+  ): Promise<ApplicationRecord | null> {
+    const app = applications.value.find((a) => a.id === appId);
+    if (!app) return null;
+
+    const updatedApp = JSON.parse(JSON.stringify(app)) as ApplicationRecord;
+    const repo = updatedApp.repositories.find((r) => r.id === repoId);
+    if (!repo) return null;
+
+    repo.ide = ide;
+    return await saveApplication(updatedApp, false);
   }
 
   async function removeApplication(appId: string): Promise<void> {
@@ -447,6 +464,7 @@ export const useCompassStore = defineStore('compass', () => {
     toggleTheme,
     setRepoPathOverride,
     saveApplication,
+    setRepositoryIde,
     removeApplication,
     loadSampleApplication,
     recoverLatestBackup,
