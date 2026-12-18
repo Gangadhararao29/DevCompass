@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [switch]$SkipTests,
-    [switch]$SkipPublish
+    [switch]$SkipPublish,
+    [switch]$CleanUiInstall
 )
 
 $ErrorActionPreference = 'Stop'
@@ -14,13 +15,15 @@ $publishDir = Join-Path $root 'artifacts\publish\win-x64'
 Write-Host '==> Building Vue 3 UI...' -ForegroundColor Cyan
 Push-Location $uiDir
 try {
-    if (Test-Path (Join-Path $uiDir 'package-lock.json')) {
-        npm ci
+    if ($CleanUiInstall -or -not (Test-Path (Join-Path $uiDir 'node_modules'))) {
+        if (Test-Path (Join-Path $uiDir 'package-lock.json')) {
+            npm ci
+        }
+        else {
+            npm install
+        }
+        if ($LASTEXITCODE -ne 0) { throw "npm install/ci failed with exit code $LASTEXITCODE" }
     }
-    else {
-        npm install
-    }
-    if ($LASTEXITCODE -ne 0) { throw "npm install/ci failed with exit code $LASTEXITCODE" }
 
     npm run build
     if ($LASTEXITCODE -ne 0) { throw "npm run build failed with exit code $LASTEXITCODE" }

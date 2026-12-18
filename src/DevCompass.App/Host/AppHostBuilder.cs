@@ -1,6 +1,9 @@
 using System.Net;
 using System.Reflection;
 using DevCompass.App.Features.Apps;
+using DevCompass.App.Features.Discovery;
+using DevCompass.App.Features.Launch;
+using DevCompass.App.Features.Runs;
 using DevCompass.App.Features.Storage;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
@@ -16,6 +19,7 @@ public sealed class DevCompassServerOptions
     public bool AllowPortlessLoopbackHost { get; init; }
     public bool UseEmbeddedUi { get; init; } = true;
     public IFolderPicker? FolderPickerOverride { get; init; }
+    public IProcessStarter? ProcessStarterOverride { get; init; }
 }
 
 public static class AppHostBuilder
@@ -57,7 +61,13 @@ public static class AppHostBuilder
         builder.Services.AddSingleton(tokenProvider);
         builder.Services.AddSingleton<StorageService>();
         builder.Services.AddSingleton<IFolderPicker>(serverOptions.FolderPickerOverride ?? new WinFormsFolderPicker());
-        builder.Services.AddSingleton<IRunTracker, NullRunTracker>();
+        builder.Services.AddSingleton<IProcessStarter>(serverOptions.ProcessStarterOverride ?? new SystemProcessStarter());
+        builder.Services.AddSingleton<ToolDetector>();
+        builder.Services.AddSingleton<LaunchService>();
+        builder.Services.AddSingleton<ProjectDiscoveryService>();
+        builder.Services.AddSingleton<RunCommandBuilder>();
+        builder.Services.AddSingleton<RunManager>();
+        builder.Services.AddSingleton<IRunTracker>(sp => sp.GetRequiredService<RunManager>());
         builder.Services.AddProblemDetails();
 
         var app = builder.Build();
@@ -99,7 +109,7 @@ public static class AppHostBuilder
             {
                 app = "DevCompass",
                 version,
-                milestone = "M2",
+                milestone = "M3",
                 port = GetBoundPort(),
                 dataDirectory = paths.DataDirectory,
                 startedAtUtc
@@ -108,6 +118,9 @@ public static class AppHostBuilder
 
         app.MapAppsEndpoints();
         app.MapStateAndTransferEndpoints();
+        app.MapLaunchEndpoints();
+        app.MapDiscoveryEndpoints();
+        app.MapRunsEndpoints();
 
         if (serverOptions.UseEmbeddedUi)
         {

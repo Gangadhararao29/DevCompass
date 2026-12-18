@@ -1,0 +1,467 @@
+using System.Diagnostics;
+using DevCompass.App.Features.Storage;
+
+namespace DevCompass.App.Features.Launch;
+
+public interface IProcessStarter
+{
+    void Start(ProcessStartInfo startInfo);
+}
+
+public sealed class SystemProcessStarter : IProcessStarter
+{
+    public void Start(ProcessStartInfo startInfo)
+    {
+        Process.Start(startInfo);
+    }
+}
+
+public sealed record LaunchActionRequest(
+    string ApplicationId,
+    string? EnvironmentId = null,
+    string? ResourceId = null,
+    string? RepositoryId = null,
+    string? ProjectPath = null,
+    string? LinkType = null,
+    bool ConfirmProduction = false);
+
+public sealed record LaunchActionResult(
+    bool Launched,
+    string Message,
+    string? ServerNameToCopy = null);
+
+public sealed class ActionValidationException : Exception
+{
+    public int StatusCode { get; }
+    public bool RequiresProductionConfirmation { get; }
+
+    public ActionValidationException(string message, int statusCode = 400, bool requiresProductionConfirmation = false)
+        : base(message)
+    {
+        StatusCode = statusCode;
+        RequiresProductionConfirmation = requiresProductionConfirmation;
+    }
+}
+
+public sealed class LaunchService
+{
+    private readonly StorageService _storage;
+    private readonly ToolDetector _toolDetector;
+    private readonly IProcessStarter _processStarter;
+
+    public LaunchService(StorageService storage, ToolDetector toolDetector, IProcessStarter processStarter)
+    {
+        _storage = storage;
+        _toolDetector = toolDetector;
+        _processStarter = processStarter;
+    }
+
+    public async Task<LaunchActionResult> ExecuteAsync(
+        string action,
+        LaunchActionRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        var configResult = await _storage.GetConfigAsync(cancellationToken).ConfigureAwait(false);
+        if (configResult.IsCorrupt || configResult.Config is null)
+        {
+            throw new ActionValidationException("Configuration is corrupt. Restore from backup first.", 409);
+        }
+
+        var app = configResult.Config.Applications.FirstOrDefault(a =>
+            string.Equals(a.Id, request.ApplicationId, StringComparison.OrdinalIgnoreCase))
+            ?? throw new ActionValidationException("Application was not found.", 404);
+
+        var state = await _storage.GetStateAsync(cancellationToken).ConfigureAwait(false);
+
+        EnvironmentRecord? env = null;
+        if (!string.IsNullOrWhiteSpace(request.EnvironmentId))
+        {
+            env = app.Environments.FirstOrDefault(e =>
+                string.Equals(e.Id, request.EnvironmentId, StringComparison.OrdinalIgnoreCase))
+                ?? throw new ActionValidationException("Environment was not found.", 404);
+        }
+
+        return action.ToLowerInvariant() switch
+        {
+            "url" => LaunchUrl(env, request),
+            "github" => LaunchGitHub(app, request),
+            "folder" => LaunchFolder(app, env, state, request),
+            "visualstudio" => await LaunchVisualStudioAsync(app, state, request, cancellationToken).ConfigureAwait(false),
+            "vscode" => await LaunchVsCodeAsync(app, state, request, cancellationToken).ConfigureAwait(false),
+            "terminal" => await LaunchTerminalAsync(app, state, request, cancellationToken).ConfigureAwait(false),
+            "ssms" => await LaunchSsmsAsync(env, state, request, cancellationToken).ConfigureAwait(false),
+            "rdp" => await LaunchRdpAsync(env, state, request, cancellationToken).ConfigureAwait(false),
+            "iis" => await LaunchIisAsync(env, state, request, cancellationToken).ConfigureAwait(false),
+            _ => throw new ActionValidationException($"Unknown launch action '{action}'.", 404)
+        };
+    }
+
+    private LaunchActionResult LaunchUrl(EnvironmentRecord? env, LaunchActionRequest request)
+    {
+        var resource = RequireResource(env, request.ResourceId);
+        var url = resource.Kind.Equals("cloud", StringComparison.OrdinalIgnoreCase)
+            ? resource.Fields.GetValueOrDefault("portalUrl")
+            : resource.Fields.GetValueOrDefault("url");
+
+        if (string.IsNullOrWhiteSpace(url) || !ConfigValidator.IsHttpOrHttpsUrl(url))
+        {
+            throw new ActionValidationException("Resource does not have a valid http or https URL.");
+        }
+
+        _processStarter.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+        return new LaunchActionResult(true, $"Opened {url}.");
+    }
+
+    private LaunchActionResult LaunchGitHub(ApplicationRecord app, LaunchActionRequest request)
+    {
+        var repo = RequireRepository(app, request.RepositoryId);
+        if (string.IsNullOrWhiteSpace(repo.GitHubUrl) || !ConfigValidator.IsHttpOrHttpsUrl(repo.GitHubUrl))
+        {
+            throw new ActionValidationException($"Repository '{repo.Name}' does not have a valid http/https GitHub URL.");
+        }
+
+        var baseUrl = repo.GitHubUrl.Trim().TrimEnd('/');
+        if (baseUrl.EndsWith(".git", StringComparison.OrdinalIgnoreCase))
+        {
+            baseUrl = baseUrl[..^4];
+        }
+
+        var branch = Uri.EscapeDataString(string.IsNullOrWhiteSpace(repo.DefaultBranch) ? "main" : repo.DefaultBranch.Trim());
+        var target = (request.LinkType ?? "repo").ToLowerInvariant() switch
+        {
+            "pulls" or "prs" => $"{baseUrl}/pulls",
+            "branch" => $"{baseUrl}/tree/{branch}",
+            "actions" => $"{baseUrl}/actions",
+            _ => baseUrl
+        };
+
+        _processStarter.Start(new ProcessStartInfo(target) { UseShellExecute = true });
+        return new LaunchActionResult(true, $"Opened {target}.");
+    }
+
+    private LaunchActionResult LaunchFolder(
+        ApplicationRecord app,
+        EnvironmentRecord? env,
+        UserState state,
+        LaunchActionRequest request)
+    {
+        string? folderPath = null;
+
+        if (!string.IsNullOrWhiteSpace(request.RepositoryId))
+        {
+            var repo = RequireRepository(app, request.RepositoryId);
+            folderPath = ResolveRepositoryPath(repo, state);
+        }
+        else if (!string.IsNullOrWhiteSpace(request.ResourceId))
+        {
+            var resource = RequireResource(env, request.ResourceId);
+            if (env?.IsProduction == true && !request.ConfirmProduction)
+            {
+                throw new ActionValidationException(
+                    $"Opening '{resource.Label}' in PRODUCTION requires confirmation.",
+                    409,
+                    requiresProductionConfirmation: true);
+            }
+
+            folderPath = resource.Kind.Equals("server", StringComparison.OrdinalIgnoreCase)
+                ? resource.Fields.GetValueOrDefault("physicalPath")
+                : resource.Fields.GetValueOrDefault("path");
+        }
+
+        var fullPath = RequireExistingDirectory(folderPath, "Folder");
+        var psi = new ProcessStartInfo("explorer.exe") { UseShellExecute = false };
+        psi.ArgumentList.Add(fullPath);
+        _processStarter.Start(psi);
+        return new LaunchActionResult(true, $"Opened folder '{fullPath}'.");
+    }
+
+    private async Task<LaunchActionResult> LaunchVisualStudioAsync(
+        ApplicationRecord app,
+        UserState state,
+        LaunchActionRequest request,
+        CancellationToken ct)
+    {
+        var repo = RequireRepository(app, request.RepositoryId);
+        var repoPath = RequireExistingDirectory(ResolveRepositoryPath(repo, state), $"Repository '{repo.Name}'");
+
+        string targetPath;
+        if (!string.IsNullOrWhiteSpace(request.ProjectPath))
+        {
+            var candidate = Path.GetFullPath(request.ProjectPath);
+            if (!IsPathInside(candidate, repoPath) || !File.Exists(candidate))
+            {
+                throw new ActionValidationException("Selected solution/project file does not exist inside the repository folder.");
+            }
+            var ext = Path.GetExtension(candidate);
+            if (!ext.Equals(".sln", StringComparison.OrdinalIgnoreCase) &&
+                !ext.Equals(".slnx", StringComparison.OrdinalIgnoreCase) &&
+                !ext.Equals(".csproj", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new ActionValidationException("Visual Studio can only open .sln, .slnx, or .csproj files.");
+            }
+            targetPath = candidate;
+        }
+        else
+        {
+            targetPath = Directory.EnumerateFiles(repoPath, "*.sln", SearchOption.AllDirectories)
+                .Concat(Directory.EnumerateFiles(repoPath, "*.slnx", SearchOption.AllDirectories))
+                .Concat(Directory.EnumerateFiles(repoPath, "*.csproj", SearchOption.AllDirectories))
+                .FirstOrDefault(p => !IsIgnoredBuildPath(p))
+                ?? throw new ActionValidationException($"No .sln, .slnx, or .csproj file was found under '{repoPath}'.");
+        }
+
+        var vs = await _toolDetector.DetectSingleAsync("visualStudio", state, ct).ConfigureAwait(false);
+        if (!vs.Available || string.IsNullOrEmpty(vs.ResolvedPath))
+        {
+            throw new ActionValidationException(vs.Note ?? "Visual Studio was not found. Configure its path in Settings.");
+        }
+
+        var psi = new ProcessStartInfo(vs.ResolvedPath) { UseShellExecute = false };
+        psi.ArgumentList.Add(targetPath);
+        _processStarter.Start(psi);
+        return new LaunchActionResult(true, $"Opened '{Path.GetFileName(targetPath)}' in Visual Studio.");
+    }
+
+    private async Task<LaunchActionResult> LaunchVsCodeAsync(
+        ApplicationRecord app,
+        UserState state,
+        LaunchActionRequest request,
+        CancellationToken ct)
+    {
+        var repo = RequireRepository(app, request.RepositoryId);
+        var repoPath = RequireExistingDirectory(ResolveRepositoryPath(repo, state), $"Repository '{repo.Name}'");
+
+        var code = await _toolDetector.DetectSingleAsync("vsCode", state, ct).ConfigureAwait(false);
+        if (!code.Available || string.IsNullOrEmpty(code.ResolvedPath))
+        {
+            throw new ActionValidationException(code.Note ?? "VS Code (Code.exe) was not found. Configure its path in Settings.");
+        }
+
+        var psi = new ProcessStartInfo(code.ResolvedPath) { UseShellExecute = false };
+        psi.ArgumentList.Add(repoPath);
+        _processStarter.Start(psi);
+        return new LaunchActionResult(true, $"Opened '{repo.Name}' in VS Code.");
+    }
+
+    private async Task<LaunchActionResult> LaunchTerminalAsync(
+        ApplicationRecord app,
+        UserState state,
+        LaunchActionRequest request,
+        CancellationToken ct)
+    {
+        var repo = RequireRepository(app, request.RepositoryId);
+        var repoPath = RequireExistingDirectory(ResolveRepositoryPath(repo, state), $"Repository '{repo.Name}'");
+
+        var terminal = await _toolDetector.DetectSingleAsync("terminal", state, ct).ConfigureAwait(false);
+        if (!terminal.Available || string.IsNullOrEmpty(terminal.ResolvedPath))
+        {
+            throw new ActionValidationException(terminal.Note ?? "No terminal executable was found.");
+        }
+
+        var psi = new ProcessStartInfo(terminal.ResolvedPath)
+        {
+            UseShellExecute = false,
+            WorkingDirectory = repoPath
+        };
+
+        if (Path.GetFileName(terminal.ResolvedPath).Equals("wt.exe", StringComparison.OrdinalIgnoreCase))
+        {
+            psi.ArgumentList.Add("-d");
+            psi.ArgumentList.Add(repoPath);
+        }
+        else if (Path.GetFileName(terminal.ResolvedPath).Contains("powershell", StringComparison.OrdinalIgnoreCase) ||
+                 Path.GetFileName(terminal.ResolvedPath).Equals("pwsh.exe", StringComparison.OrdinalIgnoreCase))
+        {
+            psi.ArgumentList.Add("-NoExit");
+        }
+
+        _processStarter.Start(psi);
+        return new LaunchActionResult(true, $"Opened terminal in '{repoPath}'.");
+    }
+
+    private async Task<LaunchActionResult> LaunchSsmsAsync(
+        EnvironmentRecord? env,
+        UserState state,
+        LaunchActionRequest request,
+        CancellationToken ct)
+    {
+        var resource = RequireResource(env, request.ResourceId);
+        if (env?.IsProduction == true && !request.ConfirmProduction)
+        {
+            throw new ActionValidationException(
+                $"Launching SSMS against PRODUCTION database '{resource.Label}' requires confirmation.",
+                409,
+                requiresProductionConfirmation: true);
+        }
+
+        var server = resource.Fields.GetValueOrDefault("server")?.Trim();
+        if (string.IsNullOrWhiteSpace(server))
+        {
+            throw new ActionValidationException($"SQL resource '{resource.Label}' has no server configured.");
+        }
+
+        var ssms = await _toolDetector.DetectSingleAsync("ssms", state, ct).ConfigureAwait(false);
+        if (!ssms.Available || string.IsNullOrEmpty(ssms.ResolvedPath))
+        {
+            throw new ActionValidationException(ssms.Note ?? "SSMS (Ssms.exe) was not found. Configure its path in Settings.");
+        }
+
+        var instance = resource.Fields.GetValueOrDefault("instance")?.Trim();
+        var port = resource.Fields.GetValueOrDefault("port")?.Trim();
+        var database = resource.Fields.GetValueOrDefault("database")?.Trim();
+        var auth = resource.Fields.GetValueOrDefault("auth")?.Trim();
+
+        var serverTarget = server;
+        if (!string.IsNullOrWhiteSpace(instance))
+        {
+            serverTarget += $"\\{instance}";
+        }
+        if (!string.IsNullOrWhiteSpace(port))
+        {
+            serverTarget += $",{port}";
+        }
+
+        var psi = new ProcessStartInfo(ssms.ResolvedPath) { UseShellExecute = false };
+        psi.ArgumentList.Add("-S");
+        psi.ArgumentList.Add(serverTarget);
+        if (!string.IsNullOrWhiteSpace(database))
+        {
+            psi.ArgumentList.Add("-d");
+            psi.ArgumentList.Add(database);
+        }
+        if (string.IsNullOrWhiteSpace(auth) || auth.Equals("windows", StringComparison.OrdinalIgnoreCase))
+        {
+            psi.ArgumentList.Add("-E");
+        }
+
+        _processStarter.Start(psi);
+        return new LaunchActionResult(true, $"Launched SSMS for {serverTarget}.");
+    }
+
+    private async Task<LaunchActionResult> LaunchRdpAsync(
+        EnvironmentRecord? env,
+        UserState state,
+        LaunchActionRequest request,
+        CancellationToken ct)
+    {
+        var resource = RequireResource(env, request.ResourceId);
+        if (env?.IsProduction == true && !request.ConfirmProduction)
+        {
+            throw new ActionValidationException(
+                $"Connecting via Remote Desktop to PRODUCTION server '{resource.Label}' requires confirmation.",
+                409,
+                requiresProductionConfirmation: true);
+        }
+
+        var host = resource.Fields.GetValueOrDefault("host")?.Trim();
+        if (string.IsNullOrWhiteSpace(host) || host.Any(char.IsWhiteSpace))
+        {
+            throw new ActionValidationException($"Server resource '{resource.Label}' does not have a valid host name.");
+        }
+
+        var rdp = await _toolDetector.DetectSingleAsync("remoteDesktop", state, ct).ConfigureAwait(false);
+        if (!rdp.Available || string.IsNullOrEmpty(rdp.ResolvedPath))
+        {
+            throw new ActionValidationException(rdp.Note ?? "mstsc.exe was not found.");
+        }
+
+        var psi = new ProcessStartInfo(rdp.ResolvedPath) { UseShellExecute = false };
+        psi.ArgumentList.Add($"/v:{host}");
+        _processStarter.Start(psi);
+        return new LaunchActionResult(true, $"Launched Remote Desktop to {host}.");
+    }
+
+    private async Task<LaunchActionResult> LaunchIisAsync(
+        EnvironmentRecord? env,
+        UserState state,
+        LaunchActionRequest request,
+        CancellationToken ct)
+    {
+        var resource = RequireResource(env, request.ResourceId);
+        if (env?.IsProduction == true && !request.ConfirmProduction)
+        {
+            throw new ActionValidationException(
+                $"Opening IIS Manager for PRODUCTION server '{resource.Label}' requires confirmation.",
+                409,
+                requiresProductionConfirmation: true);
+        }
+
+        var iis = await _toolDetector.DetectSingleAsync("iisManager", state, ct).ConfigureAwait(false);
+        if (!iis.Available || string.IsNullOrEmpty(iis.ResolvedPath))
+        {
+            throw new ActionValidationException(
+                iis.Note ?? "IIS Manager (InetMgr.exe) is not installed. Use Remote Desktop as fallback.");
+        }
+
+        var psi = new ProcessStartInfo(iis.ResolvedPath) { UseShellExecute = false };
+        _processStarter.Start(psi);
+
+        var host = resource.Fields.GetValueOrDefault("host")?.Trim();
+        return new LaunchActionResult(
+            true,
+            string.IsNullOrWhiteSpace(host)
+                ? "Launched IIS Manager."
+                : $"Launched IIS Manager. Server name '{host}' is ready to paste.",
+            ServerNameToCopy: string.IsNullOrWhiteSpace(host) ? null : host);
+    }
+
+    public static string ResolveRepositoryPath(RepositoryRecord repo, UserState state)
+    {
+        if (state.LocalRepositoryPathOverrides.TryGetValue(repo.Id, out var ov) && !string.IsNullOrWhiteSpace(ov))
+        {
+            return ov.Trim();
+        }
+        return repo.LocalPath.Trim();
+    }
+
+    private static RepositoryRecord RequireRepository(ApplicationRecord app, string? repositoryId)
+    {
+        if (string.IsNullOrWhiteSpace(repositoryId))
+        {
+            throw new ActionValidationException("repositoryId is required.");
+        }
+        return app.Repositories.FirstOrDefault(r => string.Equals(r.Id, repositoryId, StringComparison.OrdinalIgnoreCase))
+            ?? throw new ActionValidationException("Repository was not found.", 404);
+    }
+
+    private static ResourceRecord RequireResource(EnvironmentRecord? env, string? resourceId)
+    {
+        if (env is null || string.IsNullOrWhiteSpace(resourceId))
+        {
+            throw new ActionValidationException("environmentId and resourceId are required.");
+        }
+        return env.Resources.FirstOrDefault(r => string.Equals(r.Id, resourceId, StringComparison.OrdinalIgnoreCase))
+            ?? throw new ActionValidationException("Resource was not found.", 404);
+    }
+
+    private static string RequireExistingDirectory(string? path, string label)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            throw new ActionValidationException($"{label} has no local folder configured.");
+        }
+        var full = Path.GetFullPath(path.Trim().Trim('"'));
+        if (!Directory.Exists(full))
+        {
+            throw new ActionValidationException($"{label} folder does not exist: '{full}'.", 404);
+        }
+        return full;
+    }
+
+    private static bool IsPathInside(string candidatePath, string rootPath)
+    {
+        var fullCandidate = Path.GetFullPath(candidatePath);
+        var fullRoot = Path.GetFullPath(rootPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            + Path.DirectorySeparatorChar;
+        return fullCandidate.StartsWith(fullRoot, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsIgnoredBuildPath(string path)
+    {
+        var parts = path.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        return parts.Any(p => p.Equals("bin", StringComparison.OrdinalIgnoreCase) ||
+                              p.Equals("obj", StringComparison.OrdinalIgnoreCase) ||
+                              p.Equals("node_modules", StringComparison.OrdinalIgnoreCase) ||
+                              p.Equals(".git", StringComparison.OrdinalIgnoreCase));
+    }
+}

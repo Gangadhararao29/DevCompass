@@ -1,14 +1,20 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue';
-import { Download, FolderOpen, RotateCcw, Upload } from '@lucide/vue';
+import { Download, FolderOpen, RefreshCw, RotateCcw, Upload } from '@lucide/vue';
 import ConfirmDialog from '../components/ConfirmDialog.vue';
+import * as actionsApi from '../api/actionsApi';
 import * as configApi from '../api/configApi';
 import { formatError, useCompassStore } from '../stores/compassStore';
 import { useSystemStore } from '../stores/systemStore';
+import type { ToolInfo } from '../types/actions';
 import type { ImportPreviewResult } from '../types/config';
 
 const store = useCompassStore();
 const systemStore = useSystemStore();
+
+const tools = ref<ToolInfo[]>([]);
+const toolsLoading = ref(false);
+const toolDraftOverrides = ref<Record<string, string>>({});
 
 const rawImportJson = ref('');
 const importPreview = ref<ImportPreviewResult | null>(null);
@@ -21,7 +27,46 @@ onMounted(() => {
   if (!systemStore.health && !systemStore.loading) {
     void systemStore.loadHealth();
   }
+  void loadTools();
 });
+
+async function loadTools(): Promise<void> {
+  toolsLoading.value = true;
+  try {
+    tools.value = await actionsApi.getTools();
+    const map: Record<string, string> = {};
+    for (const t of tools.value) {
+      map[t.id] = t.overridePath ?? store.state.toolPaths[t.id] ?? '';
+    }
+    toolDraftOverrides.value = map;
+  } catch (err) {
+    importError.value = formatError(err, 'Could not detect local tools.');
+  } finally {
+    toolsLoading.value = false;
+  }
+}
+
+async function saveToolOverride(toolId: string, path: string): Promise<void> {
+  const nextToolPaths = { ...store.state.toolPaths };
+  const trimmed = path.trim().replace(/^"|"$/g, '');
+  if (trimmed) {
+    nextToolPaths[toolId] = trimmed;
+  } else {
+    delete nextToolPaths[toolId];
+  }
+
+  try {
+    const saved = await configApi.saveState({
+      ...store.state,
+      toolPaths: nextToolPaths
+    });
+    store.state = saved;
+    await loadTools();
+    store.announce(`Updated path override for ${toolId}.`);
+  } catch (err) {
+    importError.value = formatError(err, 'Could not save tool path override.');
+  }
+}
 
 async function handleExport(): Promise<void> {
   importError.value = null;
@@ -100,10 +145,71 @@ async function browseOverride(repoId: string, currentPath: string): Promise<void
 
 <template>
   <section class="container-lg py-4">
-    <h1 class="h3 mb-4">Settings, Backups &amp; Transfer</h1>
+    <h1 class="h3 mb-4">Settings, Tools, Backups &amp; Transfer</h1>
 
     <div v-if="importError" class="alert alert-danger" role="alert">
       {{ importError }}
+    </div>
+
+    <div class="card mb-4">
+      <div class="card-body">
+        <div class="d-flex justify-content-between align-items-center mb-3">
+          <h2 class="h5 mb-0">Detected Tools &amp; Manual Overrides</h2>
+          <button type="button" class="btn btn-outline-primary btn-sm d-inline-flex align-items-center gap-1" :disabled="toolsLoading" @click="loadTools()">
+            <RefreshCw :size="14" aria-hidden="true" />
+            <span>Re-detect</span>
+          </button>
+        </div>
+
+        <div class="table-responsive">
+          <table class="table table-sm align-middle mb-0">
+            <thead>
+              <tr>
+                <th scope="col">Tool</th>
+                <th scope="col">Status</th>
+                <th scope="col">Version / Note</th>
+                <th scope="col">Resolved or Override Path</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="t in tools" :key="t.id">
+                <td class="fw-semibold">{{ t.displayName }}</td>
+                <td>
+                  <span class="badge" :class="t.available ? 'text-bg-success' : 'text-bg-secondary'">
+                    {{ t.available ? 'Available' : 'Missing' }}
+                  </span>
+                </td>
+                <td class="small">
+                  <span v-if="t.version">{{ t.version }}</span>
+                  <span v-if="t.note" class="text-body-secondary d-block">{{ t.note }}</span>
+                </td>
+                <td>
+                  <div class="input-group input-group-sm">
+                    <input
+                      v-model="toolDraftOverrides[t.id]"
+                      type="text"
+                      class="form-control"
+                      :aria-label="`Manual path override for ${t.displayName}`"
+                      :placeholder="t.resolvedPath ?? 'Enter executable path override...'"
+                    />
+                    <button type="button" class="btn btn-outline-primary" @click="saveToolOverride(t.id, toolDraftOverrides[t.id] ?? '')">
+                      Save
+                    </button>
+                    <button
+                      v-if="t.overridePath"
+                      type="button"
+                      class="btn btn-outline-danger"
+                      @click="saveToolOverride(t.id, '')"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
     </div>
 
     <div class="row g-4">

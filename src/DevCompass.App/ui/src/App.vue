@@ -2,13 +2,17 @@
 import { onMounted } from 'vue';
 import { RouterView } from 'vue-router';
 import AppNavbar from './components/AppNavbar.vue';
+import CommandApprovalDialog from './components/CommandApprovalDialog.vue';
 import SearchModal from './components/SearchModal.vue';
 import { useCompassStore } from './stores/compassStore';
+import { useRunsStore } from './stores/runsStore';
 
 const compassStore = useCompassStore();
+const runsStore = useRunsStore();
 
 onMounted(() => {
   void compassStore.loadAll();
+  void runsStore.refreshRuns();
 });
 </script>
 
@@ -21,6 +25,7 @@ onMounted(() => {
     <RouterView />
   </main>
   <SearchModal />
+  <CommandApprovalDialog />
   <div class="visually-hidden" aria-live="polite" aria-atomic="true">
     {{ compassStore.statusAnnouncement }}
   </div>

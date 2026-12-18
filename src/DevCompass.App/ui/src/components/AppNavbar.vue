@@ -13,11 +13,13 @@ import {
 } from '@lucide/vue';
 import { RouterLink, useRoute } from 'vue-router';
 import { useCompassStore } from '../stores/compassStore';
+import { useRunsStore } from '../stores/runsStore';
 import { useSystemStore } from '../stores/systemStore';
 
 const route = useRoute();
 const systemStore = useSystemStore();
 const compassStore = useCompassStore();
+const runsStore = useRunsStore();
 
 const navItems = [
   { to: '/', label: 'Workspace', icon: LayoutGrid },
@@ -46,6 +48,12 @@ const navItems = [
               >
                 <component :is="item.icon" :size="16" aria-hidden="true" />
                 <span>{{ item.label }}</span>
+                <span
+                  v-if="item.to === '/runs' && runsStore.activeRunCount > 0"
+                  class="badge rounded-pill text-bg-success ms-1"
+                >
+                  {{ runsStore.activeRunCount }}
+                </span>
               </RouterLink>
             </li>
           </ul>
