@@ -14,7 +14,12 @@ $sln = Join-Path $root 'DevCompass.sln'
 $publishDir = Join-Path $root 'artifacts\publish\win-x64'
 
 $normalizedVersion = $Version.Trim().TrimStart('v')
-if ($normalizedVersion -match '^(\d{4})-(\d{1,2})$') {
+if ($normalizedVersion -match '^(\d{2})\.(\d{1,2})$') {
+    $assemblyVersion = "$($Matches[1]).$([int]$Matches[2]).0"
+    $informationalVersion = $normalizedVersion
+    $packageTag = "v$normalizedVersion"
+}
+elseif ($normalizedVersion -match '^(\d{4})-(\d{1,2})$') {
     $assemblyVersion = "$($Matches[1]).$([int]$Matches[2]).0"
     $informationalVersion = $normalizedVersion
     $packageTag = $normalizedVersion
@@ -25,7 +30,7 @@ elseif ($normalizedVersion -match '^(\d+\.\d+\.\d+)(?:[-+].*)?$') {
     $packageTag = "v$normalizedVersion"
 }
 else {
-    throw "Unsupported version format '$Version'. Expected 'YYYY-MM' or 'X.Y.Z'."
+    throw "Unsupported version format '$Version'. Expected 'YY.MM', 'YYYY-MM', or 'X.Y.Z'."
 }
 
 $msbuildVersionArgs = @(
