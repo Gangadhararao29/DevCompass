@@ -1,0 +1,1 @@
+{"root":["./src/main.ts","./src/api/client.ts","./src/api/sessiontoken.ts","./src/router/index.ts","./src/stores/systemstore.ts","./src/types/system.ts","./src/app.vue","./src/components/appnavbar.vue","./src/pages/editorpage.vue","./src/pages/runspage.vue","./src/pages/settingspage.vue","./src/pages/workspacepage.vue"],"version":"5.8.3"}
