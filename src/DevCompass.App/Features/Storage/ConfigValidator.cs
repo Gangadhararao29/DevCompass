@@ -4,12 +4,18 @@ public static class ConfigValidator
 {
     private static readonly HashSet<string> AllowedRepoTypes = new(StringComparer.OrdinalIgnoreCase)
     {
-        "backend", "frontend", "sql", "api", "ui", "other"
+        "", "ui", "api", "database", "worker", "shared-library", "shared", "other",
+        "backend", "frontend", "sql"
     };
 
     private static readonly HashSet<string> AllowedIdeValues = new(StringComparer.OrdinalIgnoreCase)
     {
-        "visualStudio", "vsCode", "ssms", "none", ""
+        "", "visualStudio", "vsCode", "ssms", "none"
+    };
+
+    private static readonly HashSet<string> AllowedFolderKinds = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "", "folder", "docs", "scripts", "config", "other"
     };
 
     private static readonly HashSet<string> AllowedResourceKinds = new(StringComparer.OrdinalIgnoreCase)
@@ -69,12 +75,14 @@ public static class ConfigValidator
         app.Name = app.Name?.Trim() ?? string.Empty;
         app.Description = app.Description?.Trim() ?? string.Empty;
         app.Notes = app.Notes?.Trim() ?? string.Empty;
+        app.RootPath = app.RootPath?.Trim().Trim('"') ?? string.Empty;
         app.Tags = (app.Tags ?? [])
             .Select(t => t?.Trim() ?? string.Empty)
             .Where(t => !string.IsNullOrEmpty(t))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
         app.Repositories ??= [];
+        app.Folders ??= [];
         app.Environments ??= [];
 
         if (string.IsNullOrWhiteSpace(app.Name))
@@ -82,15 +90,29 @@ public static class ConfigValidator
             errors.Add($"{prefix}: Application name is required.");
         }
 
+        string? validRootPath = null;
+        if (!string.IsNullOrEmpty(app.RootPath))
+        {
+            if (PathGuard.TryNormalizeRootPath(app.RootPath, out var normalizedRoot, out var rootError))
+            {
+                app.RootPath = normalizedRoot;
+                validRootPath = normalizedRoot;
+            }
+            else
+            {
+                errors.Add($"{prefix}: {rootError}");
+            }
+        }
+
         foreach (var repo in app.Repositories)
         {
             repo.Id = string.IsNullOrWhiteSpace(repo.Id) ? Guid.NewGuid().ToString("D") : repo.Id.Trim();
             repo.Name = repo.Name?.Trim() ?? string.Empty;
-            repo.Type = string.IsNullOrWhiteSpace(repo.Type) ? "backend" : repo.Type.Trim().ToLowerInvariant();
+            repo.Type = NormalizeRepoType(repo.Type);
             repo.GitHubUrl = repo.GitHubUrl?.Trim() ?? string.Empty;
-            repo.DefaultBranch = string.IsNullOrWhiteSpace(repo.DefaultBranch) ? "main" : repo.DefaultBranch.Trim();
+            repo.DefaultBranch = repo.DefaultBranch?.Trim() ?? string.Empty;
             repo.LocalPath = repo.LocalPath?.Trim().Trim('"') ?? string.Empty;
-            repo.Ide = repo.Ide?.Trim() ?? "vsCode";
+            repo.Ide = repo.Ide?.Trim() ?? string.Empty;
             repo.Commands ??= [];
 
             if (string.IsNullOrWhiteSpace(repo.Name))
@@ -113,6 +135,35 @@ public static class ConfigValidator
                 errors.Add($"{prefix}: Repository '{repo.Name}' gitHubUrl must use http or https.");
             }
 
+            string? resolvedRepoRoot = null;
+            if (string.IsNullOrWhiteSpace(repo.LocalPath))
+            {
+                errors.Add($"{prefix}: Repository '{repo.Name}' local folder path is required.");
+            }
+            else if (validRootPath is not null)
+            {
+                if (PathGuard.TryResolveInsideRoot(validRootPath, repo.LocalPath, out var resolvedRepoPath, out var pathError))
+                {
+                    resolvedRepoRoot = resolvedRepoPath;
+                    if (Path.IsPathFullyQualified(repo.LocalPath))
+                    {
+                        repo.LocalPath = resolvedRepoPath;
+                    }
+                }
+                else
+                {
+                    errors.Add($"{prefix}: Repository '{repo.Name}': {pathError}");
+                }
+            }
+            else if (Path.IsPathRooted(repo.LocalPath) && !Path.IsPathFullyQualified(repo.LocalPath))
+            {
+                errors.Add($"{prefix}: Repository '{repo.Name}' local folder path '{repo.LocalPath}' must be a fully qualified path.");
+            }
+            else if (Path.IsPathFullyQualified(repo.LocalPath))
+            {
+                resolvedRepoRoot = PathGuard.TrimTrailingSeparators(Path.GetFullPath(repo.LocalPath));
+            }
+
             foreach (var cmd in repo.Commands)
             {
                 cmd.Id = string.IsNullOrWhiteSpace(cmd.Id) ? Guid.NewGuid().ToString("D") : cmd.Id.Trim();
@@ -127,6 +178,64 @@ public static class ConfigValidator
                 {
                     errors.Add($"{prefix}: Command label in repository '{repo.Name}' is required.");
                 }
+
+                if (!string.IsNullOrWhiteSpace(cmd.WorkingDirectory))
+                {
+                    var allowedWdBase = resolvedRepoRoot ?? validRootPath;
+                    if (allowedWdBase is not null)
+                    {
+                        if (!PathGuard.TryResolveInsideRoot(allowedWdBase, cmd.WorkingDirectory, out _, out var wdError))
+                        {
+                            errors.Add($"{prefix}: Command '{cmd.Label}' in repository '{repo.Name}': {wdError}");
+                        }
+                    }
+                    else if (Path.IsPathRooted(cmd.WorkingDirectory) && !Path.IsPathFullyQualified(cmd.WorkingDirectory))
+                    {
+                        errors.Add($"{prefix}: Command '{cmd.Label}' working directory '{cmd.WorkingDirectory}' is invalid.");
+                    }
+                }
+            }
+        }
+
+        foreach (var folder in app.Folders)
+        {
+            folder.Id = string.IsNullOrWhiteSpace(folder.Id) ? Guid.NewGuid().ToString("D") : folder.Id.Trim();
+            folder.Name = folder.Name?.Trim() ?? string.Empty;
+            folder.LocalPath = folder.LocalPath?.Trim().Trim('"') ?? string.Empty;
+            folder.Kind = string.IsNullOrWhiteSpace(folder.Kind) ? "folder" : folder.Kind.Trim().ToLowerInvariant();
+            folder.Notes = folder.Notes?.Trim() ?? string.Empty;
+
+            if (string.IsNullOrWhiteSpace(folder.Name))
+            {
+                errors.Add($"{prefix}: Project folder name is required.");
+            }
+
+            if (!AllowedFolderKinds.Contains(folder.Kind))
+            {
+                errors.Add($"{prefix}: Project folder '{folder.Name}' has unsupported kind '{folder.Kind}'.");
+            }
+
+            if (string.IsNullOrWhiteSpace(folder.LocalPath))
+            {
+                errors.Add($"{prefix}: Project folder '{folder.Name}' local folder path is required.");
+            }
+            else if (validRootPath is not null)
+            {
+                if (PathGuard.TryResolveInsideRoot(validRootPath, folder.LocalPath, out var resolvedFolderPath, out var folderError))
+                {
+                    if (Path.IsPathFullyQualified(folder.LocalPath))
+                    {
+                        folder.LocalPath = resolvedFolderPath;
+                    }
+                }
+                else
+                {
+                    errors.Add($"{prefix}: Project folder '{folder.Name}': {folderError}");
+                }
+            }
+            else if (Path.IsPathRooted(folder.LocalPath) && !Path.IsPathFullyQualified(folder.LocalPath))
+            {
+                errors.Add($"{prefix}: Project folder '{folder.Name}' local folder path '{folder.LocalPath}' must be a fully qualified path.");
             }
         }
 
@@ -216,5 +325,16 @@ public static class ConfigValidator
         return Uri.TryCreate(value, UriKind.Absolute, out var uri) &&
                (string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static string NormalizeRepoType(string? rawType)
+    {
+        var trimmed = rawType?.Trim().ToLowerInvariant() ?? string.Empty;
+        return trimmed switch
+        {
+            "shared library" or "shared_library" => "shared-library",
+            "db" => "database",
+            _ => trimmed
+        };
     }
 }

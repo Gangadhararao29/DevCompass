@@ -78,7 +78,16 @@ public sealed class RunCommandBuilder
             ?? throw new RunPreconditionException("Repository was not found.", 404);
 
         var state = await _storage.GetStateAsync(cancellationToken).ConfigureAwait(false);
-        var repoRoot = LaunchService.ResolveRepositoryPath(repo, state);
+        string repoRoot;
+        try
+        {
+            repoRoot = LaunchService.ResolveRepositoryPath(app, repo, state);
+        }
+        catch (ActionValidationException ex)
+        {
+            throw new RunPreconditionException(ex.Message, ex.StatusCode);
+        }
+
         if (string.IsNullOrWhiteSpace(repoRoot) || !Directory.Exists(repoRoot))
         {
             throw new RunPreconditionException(
@@ -87,7 +96,7 @@ public sealed class RunCommandBuilder
                     : $"Repository folder does not exist: '{repoRoot}'.",
                 404);
         }
-        repoRoot = Path.GetFullPath(repoRoot);
+        repoRoot = PathGuard.TrimTrailingSeparators(Path.GetFullPath(repoRoot));
 
         string label;
         string rawExecutable;
@@ -109,19 +118,33 @@ public sealed class RunCommandBuilder
             label = savedCmd.Label;
             rawExecutable = savedCmd.Executable.Trim();
             args = [.. savedCmd.Arguments];
-            workingDir = string.IsNullOrWhiteSpace(savedCmd.WorkingDirectory)
-                ? repoRoot
-                : Path.IsPathRooted(savedCmd.WorkingDirectory)
-                    ? Path.GetFullPath(savedCmd.WorkingDirectory)
-                    : Path.GetFullPath(Path.Combine(repoRoot, savedCmd.WorkingDirectory));
+            if (string.IsNullOrWhiteSpace(savedCmd.WorkingDirectory))
+            {
+                workingDir = repoRoot;
+            }
+            else
+            {
+                if (!PathGuard.TryResolveInsideRoot(repoRoot, savedCmd.WorkingDirectory, out var resolvedWd, out var wdError))
+                {
+                    throw new RunPreconditionException(
+                        wdError ?? $"Working directory '{savedCmd.WorkingDirectory}' escapes repository root '{repoRoot}'.");
+                }
+                if (!string.IsNullOrWhiteSpace(app.RootPath) &&
+                    !PathGuard.TryResolveInsideRoot(app.RootPath, resolvedWd, out _, out var rootWdError))
+                {
+                    throw new RunPreconditionException(
+                        rootWdError ?? $"Working directory '{savedCmd.WorkingDirectory}' escapes project root '{app.RootPath}'.");
+                }
+                workingDir = resolvedWd;
+            }
             approvalKey = $"cmd:{savedCmd.Id}";
         }
         else if (!string.IsNullOrWhiteSpace(request.ProjectPath))
         {
-            var fullProj = Path.GetFullPath(request.ProjectPath);
-            if (!IsPathInside(fullProj, repoRoot) || !File.Exists(fullProj))
+            if (!PathGuard.TryResolveInsideRoot(repoRoot, request.ProjectPath, out var fullProj, out var projError) ||
+                !File.Exists(fullProj))
             {
-                throw new RunPreconditionException("Selected project file does not exist inside the repository folder.", 404);
+                throw new RunPreconditionException(projError ?? "Selected project file does not exist inside the repository folder.", 404);
             }
 
             var projDir = Path.GetDirectoryName(fullProj) ?? repoRoot;
@@ -301,13 +324,5 @@ public sealed class RunCommandBuilder
 
         var digest = SHA256.HashData(Encoding.UTF8.GetBytes(canonical.ToString()));
         return Convert.ToHexStringLower(digest);
-    }
-
-    private static bool IsPathInside(string candidatePath, string rootPath)
-    {
-        var fullCandidate = Path.GetFullPath(candidatePath);
-        var fullRoot = Path.GetFullPath(rootPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-            + Path.DirectorySeparatorChar;
-        return fullCandidate.StartsWith(fullRoot, StringComparison.OrdinalIgnoreCase);
     }
 }

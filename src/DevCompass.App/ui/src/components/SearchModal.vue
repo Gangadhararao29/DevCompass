@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
-import { FolderGit2, Layers, Search, Server } from '@lucide/vue';
+import { Folder, FolderGit2, Layers, Search, Server } from '@lucide/vue';
 import { useCompassStore } from '../stores/compassStore';
+import { resolvePathUnderRoot } from '../types/config';
 
 interface SearchResultItem {
   key: string;
-  category: 'Application' | 'Repository' | 'Resource';
+  category: 'Project' | 'Repository' | 'Folder' | 'Resource';
   title: string;
   subtitle: string;
   appId: string;
@@ -24,26 +25,40 @@ const results = computed<SearchResultItem[]>(() => {
   const items: SearchResultItem[] = [];
 
   for (const app of store.applications) {
-    const appText = `${app.name} ${app.description} ${app.tags.join(' ')} ${app.notes}`.toLowerCase();
+    const appText = `${app.name} ${app.description} ${app.rootPath ?? ''} ${app.tags.join(' ')} ${app.notes}`.toLowerCase();
     if (!q || appText.includes(q)) {
       items.push({
         key: `app:${app.id}`,
-        category: 'Application',
+        category: 'Project',
         title: app.name,
-        subtitle: app.description || (app.tags.length ? app.tags.join(', ') : 'Application'),
+        subtitle: app.description || app.rootPath || (app.tags.length ? app.tags.join(', ') : 'Project'),
         appId: app.id
       });
     }
 
     for (const repo of app.repositories) {
-      const effectivePath = store.effectiveRepoPath(repo).path;
+      const effectivePath = store.effectiveRepoPath(repo, app.rootPath).path;
       const repoText = `${repo.name} ${repo.type} ${effectivePath} ${repo.gitHubUrl}`.toLowerCase();
       if (!q || repoText.includes(q)) {
         items.push({
           key: `repo:${app.id}:${repo.id}`,
           category: 'Repository',
           title: `${app.name} — ${repo.name}`,
-          subtitle: `${repo.type}${effectivePath ? ` • ${effectivePath}` : ''}`,
+          subtitle: `${repo.type || 'repository'}${effectivePath ? ` • ${effectivePath}` : ''}`,
+          appId: app.id
+        });
+      }
+    }
+
+    for (const folder of app.folders ?? []) {
+      const effectiveFolderPath = app.rootPath ? resolvePathUnderRoot(app.rootPath, folder.localPath) : folder.localPath;
+      const folderText = `${folder.name} ${folder.kind} ${effectiveFolderPath} ${folder.notes}`.toLowerCase();
+      if (!q || folderText.includes(q)) {
+        items.push({
+          key: `folder:${app.id}:${folder.id}`,
+          category: 'Folder',
+          title: `${app.name} — ${folder.name}`,
+          subtitle: `${folder.kind || 'folder'}${effectiveFolderPath ? ` • ${effectiveFolderPath}` : ''}`,
           appId: app.id
         });
       }
@@ -162,8 +177,9 @@ onUnmounted(() => {
               class="btn btn-link text-start text-decoration-none w-100 p-2 d-flex align-items-start gap-2"
               @click="selectResult(item)"
             >
-              <Layers v-if="item.category === 'Application'" :size="16" aria-hidden="true" class="mt-1 flex-shrink-0" />
+              <Layers v-if="item.category === 'Project'" :size="16" aria-hidden="true" class="mt-1 flex-shrink-0" />
               <FolderGit2 v-else-if="item.category === 'Repository'" :size="16" aria-hidden="true" class="mt-1 flex-shrink-0" />
+              <Folder v-else-if="item.category === 'Folder'" :size="16" aria-hidden="true" class="mt-1 flex-shrink-0" />
               <Server v-else :size="16" aria-hidden="true" class="mt-1 flex-shrink-0" />
               <span class="flex-grow-1">
                 <span class="d-block fw-semibold text-body">{{ item.title }}</span>

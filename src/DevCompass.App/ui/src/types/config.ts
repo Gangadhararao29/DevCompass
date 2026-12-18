@@ -6,9 +6,28 @@ export interface CommandRecord {
   workingDirectory: string;
 }
 
-export type RepoType = 'backend' | 'frontend' | 'sql' | 'api' | 'ui' | 'other';
-export type RepoIde = 'visualStudio' | 'vsCode' | 'ssms' | 'none';
+export type RepoType =
+  | ''
+  | 'ui'
+  | 'api'
+  | 'database'
+  | 'worker'
+  | 'shared-library'
+  | 'other'
+  | 'backend'
+  | 'frontend'
+  | 'sql'
+  | 'shared';
+export type RepoIde = '' | 'visualStudio' | 'vsCode' | 'ssms' | 'none';
 export type ResourceKind = 'url' | 'sql' | 'server' | 'folder' | 'cloud' | 'other';
+
+export interface ProjectFolderRecord {
+  id: string;
+  name: string;
+  localPath: string;
+  kind: string;
+  notes: string;
+}
 
 export interface RepositoryRecord {
   id: string;
@@ -43,7 +62,9 @@ export interface ApplicationRecord {
   description: string;
   tags: string[];
   notes: string;
+  rootPath: string;
   repositories: RepositoryRecord[];
+  folders: ProjectFolderRecord[];
   environments: EnvironmentRecord[];
 }
 
@@ -155,4 +176,73 @@ export function createGuid(): string {
     const v = c === 'x' ? r : (r & 0x3) | 0x8;
     return v.toString(16);
   });
+}
+
+export function isWindowsAbsolutePath(value: string): boolean {
+  const trimmed = value.trim().replace(/^"|"$/g, '');
+  return /^[A-Za-z]:[\\/]/.test(trimmed) || /^\\\\[^\\]/.test(trimmed);
+}
+
+export function resolvePathUnderRoot(rootPath: string, candidatePath: string): string {
+  const root = rootPath.trim().replace(/^"|"$/g, '').replace(/[\\/]+$/, '');
+  const cand = candidatePath.trim().replace(/^"|"$/g, '');
+  if (!root || !cand) return cand;
+  if (isWindowsAbsolutePath(cand)) return cand.replace(/[\\/]+$/, '');
+  const rel = cand.replace(/^[.\\/]+/, '').replace(/\//g, '\\');
+  return rel ? `${root}\\${rel}` : root;
+}
+
+export function isCandidateInsideRoot(rootPath: string, candidatePath: string): boolean {
+  const root = rootPath.trim().replace(/^"|"$/g, '').replace(/\//g, '\\').replace(/\\+$/, '');
+  const cand = candidatePath.trim().replace(/^"|"$/g, '').replace(/\//g, '\\');
+  if (!root) return true;
+  if (!cand) return false;
+
+  // Partial rooted paths like "C:foo" or "\foo"
+  if ((/^[A-Za-z]:/.test(cand) && !/^[A-Za-z]:\\/.test(cand)) || (cand.startsWith('\\') && !cand.startsWith('\\\\'))) {
+    return false;
+  }
+
+  const normalizeSegments = (baseSegments: string[], relSegments: string[]): string[] | null => {
+    const stack = [...baseSegments];
+    for (const seg of relSegments) {
+      if (!seg || seg === '.') continue;
+      if (seg === '..') {
+        if (stack.length <= baseSegments.length) return null;
+        stack.pop();
+      } else {
+        stack.push(seg);
+      }
+    }
+    return stack;
+  };
+
+  if (isWindowsAbsolutePath(cand)) {
+    const cleanCand = cand.replace(/\\+$/, '');
+    if (cleanCand.split('\\').includes('..')) {
+      // Canonicalize segments
+      const parts = cleanCand.split('\\').filter(Boolean);
+      const resolved: string[] = [];
+      for (const p of parts) {
+        if (p === '.') continue;
+        if (p === '..') {
+          if (resolved.length <= 1) return false;
+          resolved.pop();
+        } else {
+          resolved.push(p);
+        }
+      }
+      const rebuilt = resolved.join('\\').toLowerCase();
+      const lowerRoot = root.toLowerCase();
+      return rebuilt === lowerRoot || rebuilt.startsWith(`${lowerRoot}\\`);
+    }
+    const lowerCand = cleanCand.toLowerCase();
+    const lowerRoot = root.toLowerCase();
+    return lowerCand === lowerRoot || lowerCand.startsWith(`${lowerRoot}\\`);
+  }
+
+  const rootParts = root.split('\\').filter(Boolean);
+  const relParts = cand.split('\\');
+  const resolved = normalizeSegments(rootParts, relParts);
+  return resolved !== null;
 }

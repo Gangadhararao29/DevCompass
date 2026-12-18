@@ -31,11 +31,35 @@ public sealed class ApplicationRecord
     [JsonPropertyName("notes")]
     public string Notes { get; set; } = string.Empty;
 
+    [JsonPropertyName("rootPath")]
+    public string RootPath { get; set; } = string.Empty;
+
     [JsonPropertyName("repositories")]
     public List<RepositoryRecord> Repositories { get; set; } = [];
 
+    [JsonPropertyName("folders")]
+    public List<ProjectFolderRecord> Folders { get; set; } = [];
+
     [JsonPropertyName("environments")]
     public List<EnvironmentRecord> Environments { get; set; } = [];
+}
+
+public sealed class ProjectFolderRecord
+{
+    [JsonPropertyName("id")]
+    public string Id { get; set; } = string.Empty;
+
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = string.Empty;
+
+    [JsonPropertyName("localPath")]
+    public string LocalPath { get; set; } = string.Empty;
+
+    [JsonPropertyName("kind")]
+    public string Kind { get; set; } = "folder";
+
+    [JsonPropertyName("notes")]
+    public string Notes { get; set; } = string.Empty;
 }
 
 public sealed class RepositoryRecord
@@ -47,19 +71,19 @@ public sealed class RepositoryRecord
     public string Name { get; set; } = string.Empty;
 
     [JsonPropertyName("type")]
-    public string Type { get; set; } = "backend";
+    public string Type { get; set; } = string.Empty;
 
     [JsonPropertyName("gitHubUrl")]
     public string GitHubUrl { get; set; } = string.Empty;
 
     [JsonPropertyName("defaultBranch")]
-    public string DefaultBranch { get; set; } = "main";
+    public string DefaultBranch { get; set; } = string.Empty;
 
     [JsonPropertyName("localPath")]
     public string LocalPath { get; set; } = string.Empty;
 
     [JsonPropertyName("ide")]
-    public string Ide { get; set; } = "vsCode";
+    public string Ide { get; set; } = string.Empty;
 
     [JsonPropertyName("commands")]
     public List<CommandRecord> Commands { get; set; } = [];

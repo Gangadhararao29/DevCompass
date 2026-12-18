@@ -30,8 +30,8 @@ import * as actionsApi from '../api/actionsApi';
 import * as configApi from '../api/configApi';
 import { formatError, useCompassStore } from '../stores/compassStore';
 import { useRunsStore } from '../stores/runsStore';
-import type { LaunchActionRequest, RepositoryScanResult } from '../types/actions';
-import { buildGitHubLinks, isSafeHttpUrl, type ResourceRecord } from '../types/config';
+import type { LaunchActionRequest, ProjectDiscoveryResult, RepositoryScanResult } from '../types/actions';
+import { buildGitHubLinks, isSafeHttpUrl, resolvePathUnderRoot, type ResourceRecord } from '../types/config';
 
 const store = useCompassStore();
 const runsStore = useRunsStore();
@@ -41,10 +41,16 @@ const sidebarFilter = ref('');
 const copiedKey = ref<string | null>(null);
 const actionMessage = ref<{ type: 'success' | 'danger'; text: string } | null>(null);
 
-// Master folder quick-setup on first launch
+// Root folder quick-setup on first launch
 const masterFolderPath = ref('');
 const masterAppName = ref('');
 const masterScanning = ref(false);
+const includeDiscoveredFolders = ref(true);
+const firstLaunchPreview = ref<ProjectDiscoveryResult | null>(null);
+
+// Rediscover banner for existing project
+const rediscoverResult = ref<ProjectDiscoveryResult | null>(null);
+const rediscovering = ref(false);
 
 // Per-repo project scan results
 const scanResults = ref<Record<string, RepositoryScanResult>>({});
@@ -200,9 +206,29 @@ async function browseMasterFolder(): Promise<void> {
     const picked = await configApi.pickFolder(masterFolderPath.value || undefined);
     if (!picked.cancelled && picked.path) {
       masterFolderPath.value = picked.path;
+      firstLaunchPreview.value = null;
     }
   } catch (err) {
     actionMessage.value = { type: 'danger', text: formatError(err, 'Could not open folder picker.') };
+  }
+}
+
+async function previewProjectDiscovery(): Promise<void> {
+  if (!masterFolderPath.value.trim()) return;
+  actionMessage.value = null;
+  masterScanning.value = true;
+  try {
+    const res = await actionsApi.discoverProjectRoot(
+      masterFolderPath.value.trim(),
+      masterAppName.value.trim() || undefined,
+      false,
+      includeDiscoveredFolders.value
+    );
+    firstLaunchPreview.value = res.discovery;
+  } catch (err) {
+    actionMessage.value = { type: 'danger', text: formatError(err, 'Project root scan failed.') };
+  } finally {
+    masterScanning.value = false;
   }
 }
 
@@ -211,41 +237,141 @@ async function scanAndCreateFromMaster(): Promise<void> {
   actionMessage.value = null;
   masterScanning.value = true;
   try {
-    const res = await actionsApi.scanMasterFolder(
+    const res = await actionsApi.discoverProjectRoot(
       masterFolderPath.value.trim(),
       masterAppName.value.trim() || undefined,
       true,
+      includeDiscoveredFolders.value,
       store.config.revision
     );
     if (res.createdConfig) {
+      firstLaunchPreview.value = null;
       await store.loadAll();
       if (res.application) {
         await store.selectApplication(res.application.id);
       }
       actionMessage.value = {
         type: 'success',
-        text: `Created '${res.application?.name ?? res.scan.suggestedAppName}' from master folder (any unfound repo folders were left empty).`
+        text: `Created project '${res.application?.name ?? res.discovery.suggestedProjectName}' with ${res.discovery.repositories.length} repository/repositories.`
       };
     }
   } catch (err) {
-    actionMessage.value = { type: 'danger', text: formatError(err, 'Master folder scan failed.') };
+    actionMessage.value = { type: 'danger', text: formatError(err, 'Project root discovery failed.') };
   } finally {
     masterScanning.value = false;
   }
 }
 
+async function rediscoverSelectedProject(): Promise<void> {
+  if (!store.selectedApp?.rootPath) return;
+  actionMessage.value = null;
+  rediscovering.value = true;
+  try {
+    rediscoverResult.value = await actionsApi.rediscoverProject(store.selectedApp.id);
+  } catch (err) {
+    actionMessage.value = { type: 'danger', text: formatError(err, 'Rediscovery failed.') };
+  } finally {
+    rediscovering.value = false;
+  }
+}
+
+const newlyDiscoveredRepos = computed(() => {
+  if (!rediscoverResult.value || !store.selectedApp) return [];
+  const root = store.selectedApp.rootPath;
+  const existing = new Set(
+    store.selectedApp.repositories.map((r) => resolvePathUnderRoot(root, r.localPath).toLowerCase())
+  );
+  return rediscoverResult.value.repositories.filter(
+    (d) => !existing.has(d.localPath.replace(/[\\/]+$/, '').toLowerCase())
+  );
+});
+
+const newlyDiscoveredFolders = computed(() => {
+  if (!rediscoverResult.value || !store.selectedApp) return [];
+  const root = store.selectedApp.rootPath;
+  const existing = new Set(
+    (store.selectedApp.folders ?? []).map((f) => resolvePathUnderRoot(root, f.localPath).toLowerCase())
+  );
+  return rediscoverResult.value.folders.filter(
+    (d) => !existing.has(d.localPath.replace(/[\\/]+$/, '').toLowerCase())
+  );
+});
+
+async function applyRediscovery(): Promise<void> {
+  if (!store.selectedApp || !rediscoverResult.value) return;
+  const updatedApp = JSON.parse(JSON.stringify(store.selectedApp)) as typeof store.selectedApp;
+  updatedApp.folders = updatedApp.folders ?? [];
+
+  for (const r of newlyDiscoveredRepos.value) {
+    updatedApp.repositories.push({
+      id: crypto.randomUUID(),
+      name: r.name,
+      type: r.suggestedType,
+      gitHubUrl: r.gitHubUrl,
+      defaultBranch: r.defaultBranch,
+      localPath: r.localPath,
+      ide: r.suggestedIde,
+      commands: []
+    });
+  }
+
+  for (const f of newlyDiscoveredFolders.value) {
+    updatedApp.folders.push({
+      id: crypto.randomUUID(),
+      name: f.name,
+      localPath: f.localPath,
+      kind: f.kind,
+      notes: ''
+    });
+  }
+
+  try {
+    await store.saveApplication(updatedApp, false);
+    rediscoverResult.value = null;
+    actionMessage.value = { type: 'success', text: 'Updated project with newly discovered repositories and folders.' };
+  } catch (err) {
+    actionMessage.value = { type: 'danger', text: formatError(err, 'Failed to save rediscovered items.') };
+  }
+}
+
 function formatRepoType(type: string): string {
   switch (type.toLowerCase()) {
-    case 'backend':
+    case 'ui':
+      return 'UI';
     case 'api':
+      return 'API';
+    case 'database':
+      return 'Database';
+    case 'worker':
+      return 'Worker';
+    case 'shared-library':
+    case 'shared':
+      return 'Shared Library';
+    case 'backend':
       return 'Backend';
     case 'frontend':
-    case 'ui':
       return 'Frontend';
     case 'sql':
       return 'SQL';
+    case 'other':
+      return 'Other';
     default:
-      return type || 'Other';
+      return type || '';
+  }
+}
+
+function formatIdeName(ide: string): string {
+  switch (ide) {
+    case 'visualStudio':
+      return 'Visual Studio';
+    case 'vsCode':
+      return 'VS Code';
+    case 'ssms':
+      return 'SSMS';
+    case 'none':
+      return 'None';
+    default:
+      return ide;
   }
 }
 </script>
@@ -289,45 +415,82 @@ function formatRepoType(type: string): string {
       Loading applications and settings...
     </div>
 
-    <div v-else-if="!store.isCorrupt && store.applications.length === 0" class="card mx-auto my-4" style="max-inline-size: 46rem">
+    <div v-else-if="!store.isCorrupt && store.applications.length === 0" class="card mx-auto my-4" style="max-inline-size: 50rem">
       <div class="card-body p-4">
         <h1 class="h4 mb-2 text-center">Welcome to DevCompass</h1>
         <p class="text-body-secondary mb-4 text-center">
-          Scan a master project folder to auto-detect Backend (<code>.sln</code>), Frontend (<code>package.json</code>), and SQL (<code>.sqlproj</code>) folders—leaving any unfound ones empty—or start manually.
+          Select one project root folder to discover repositories (single-repo or multi-repo) and project folders strictly inside that root, or create a project manually.
         </p>
 
         <div class="border rounded p-3 mb-4 bg-body-tertiary">
           <h2 class="h6 mb-2 d-flex align-items-center gap-2">
             <FolderSearch :size="16" aria-hidden="true" />
-            <span>First-Launch Master Folder Scan</span>
+            <span>Create Project from Root Folder</span>
           </h2>
           <div class="row g-2 align-items-end">
-            <div class="col-md-7">
-              <label for="master-folder-input" class="form-label small mb-1">Master Folder Path</label>
+            <div class="col-md-6">
+              <label for="master-folder-input" class="form-label small mb-1">Project Root Folder</label>
               <div class="input-group input-group-sm">
                 <input
                   id="master-folder-input"
                   v-model="masterFolderPath"
                   type="text"
                   class="form-control"
-                  placeholder="e.g. C:\src\my-app"
+                  placeholder="e.g. D:\Code\CompanyProject"
+                  @input="firstLaunchPreview = null"
                 />
                 <button type="button" class="btn btn-outline-secondary" @click="browseMasterFolder()">Browse</button>
               </div>
             </div>
             <div class="col-md-3">
-              <label for="master-app-name" class="form-label small mb-1">App Name (optional)</label>
+              <label for="master-app-name" class="form-label small mb-1">Project Name (optional)</label>
               <input id="master-app-name" v-model="masterAppName" type="text" class="form-control form-control-sm" placeholder="Folder name" />
             </div>
-            <div class="col-md-2">
+            <div class="col-md-3 d-flex gap-1">
               <button
                 type="button"
-                class="btn btn-primary btn-sm w-100"
+                class="btn btn-outline-primary btn-sm flex-grow-1"
+                :disabled="masterScanning || !masterFolderPath.trim()"
+                @click="previewProjectDiscovery()"
+              >
+                Preview
+              </button>
+              <button
+                type="button"
+                class="btn btn-primary btn-sm flex-grow-1"
                 :disabled="masterScanning || !masterFolderPath.trim()"
                 @click="scanAndCreateFromMaster()"
               >
                 {{ masterScanning ? 'Scanning...' : 'Scan & Add' }}
               </button>
+            </div>
+          </div>
+
+          <div class="form-check mt-2">
+            <input id="include-folders-check" v-model="includeDiscoveredFolders" type="checkbox" class="form-check-input" />
+            <label for="include-folders-check" class="form-check-label small">
+              Include non-repository folders (e.g. Documentation) as project resources
+            </label>
+          </div>
+
+          <div v-if="firstLaunchPreview" class="mt-3 pt-3 border-top small">
+            <div class="fw-semibold mb-2">
+              Project: {{ masterAppName.trim() || firstLaunchPreview.suggestedProjectName }}
+              <span class="text-body-secondary fw-normal">({{ firstLaunchPreview.rootPath }})</span>
+            </div>
+            <div v-if="firstLaunchPreview.repositories.length === 0" class="text-body-secondary mb-2">
+              No repositories detected under this folder. You can still create the project and add repositories manually.
+            </div>
+            <ul v-else class="list-group list-group-flush mb-2">
+              <li v-for="repo in firstLaunchPreview.repositories" :key="repo.localPath" class="list-group-item bg-transparent px-0 py-1">
+                <strong>{{ repo.name }}</strong>
+                <span v-if="repo.suggestedType" class="badge text-bg-primary ms-1">{{ formatRepoType(repo.suggestedType) }}</span>
+                <span class="text-body-secondary ms-2"><code>{{ repo.relativePath === '.' ? '.' : repo.relativePath }}</code></span>
+                <span v-if="repo.gitHubUrl" class="text-body-secondary ms-2">• {{ repo.gitHubUrl }}</span>
+              </li>
+            </ul>
+            <div v-if="includeDiscoveredFolders && firstLaunchPreview.folders.length > 0" class="text-body-secondary">
+              Other folders: {{ firstLaunchPreview.folders.map((f) => f.name).join(', ') }}
             </div>
           </div>
         </div>
@@ -403,7 +566,7 @@ function formatRepoType(type: string): string {
             </div>
 
             <div class="d-flex align-items-center justify-content-between mb-2">
-              <h2 class="h6 text-uppercase text-body-secondary small mb-0">Applications</h2>
+              <h2 class="h6 text-uppercase text-body-secondary small mb-0">Projects</h2>
               <RouterLink to="/editor?new=1" class="btn btn-outline-primary btn-sm py-0 px-2">
                 + New
               </RouterLink>
@@ -482,6 +645,337 @@ function formatRepoType(type: string): string {
             <p v-if="store.selectedApp.notes" class="mt-3 mb-0 small bg-body-tertiary p-2 rounded border">
               {{ store.selectedApp.notes }}
             </p>
+
+            <div v-if="store.selectedApp.rootPath" class="mt-3 pt-2 border-top d-flex flex-wrap align-items-center justify-content-between gap-2 small">
+              <div class="d-flex flex-wrap align-items-center gap-2">
+                <span class="text-body-secondary fw-semibold">Project Root:</span>
+                <code class="text-break">{{ store.selectedApp.rootPath }}</code>
+                <button
+                  type="button"
+                  class="btn btn-outline-secondary btn-sm py-0 px-1"
+                  aria-label="Copy project root path"
+                  @click="copyValue(`root:${store.selectedApp.id}`, store.selectedApp.rootPath)"
+                >
+                  <Check v-if="copiedKey === `root:${store.selectedApp.id}`" :size="13" aria-hidden="true" />
+                  <Copy v-else :size="13" aria-hidden="true" />
+                </button>
+              </div>
+              <div class="d-flex flex-wrap gap-1">
+                <button
+                  type="button"
+                  class="btn btn-outline-secondary btn-sm py-0 px-2 d-inline-flex align-items-center gap-1"
+                  @click="runAction('folder', { applicationId: store.selectedApp.id, folderId: '__root__' })"
+                >
+                  <FolderOpen :size="13" aria-hidden="true" />
+                  <span>Open Root</span>
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-outline-secondary btn-sm py-0 px-2 d-inline-flex align-items-center gap-1"
+                  @click="runAction('vsCode', { applicationId: store.selectedApp.id, folderId: '__root__' })"
+                >
+                  <Code2 :size="13" aria-hidden="true" />
+                  <span>VS Code</span>
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-outline-success btn-sm py-0 px-2 d-inline-flex align-items-center gap-1"
+                  :disabled="rediscovering"
+                  @click="rediscoverSelectedProject()"
+                >
+                  <FolderSearch :size="13" aria-hidden="true" />
+                  <span>{{ rediscovering ? 'Rediscovering...' : 'Rediscover' }}</span>
+                </button>
+              </div>
+            </div>
+
+            <div v-if="rediscoverResult" class="alert alert-info mt-3 mb-0 small">
+              <div class="d-flex flex-wrap justify-content-between align-items-center gap-2">
+                <div>
+                  <strong>Rediscovery complete:</strong>
+                  Found {{ newlyDiscoveredRepos.length }} new repository/repositories and {{ newlyDiscoveredFolders.length }} new folder(s).
+                </div>
+                <div class="d-flex gap-2">
+                  <button
+                    v-if="newlyDiscoveredRepos.length > 0 || newlyDiscoveredFolders.length > 0"
+                    type="button"
+                    class="btn btn-primary btn-sm py-0"
+                    :disabled="store.saving"
+                    @click="applyRediscovery()"
+                  >
+                    Add New Items
+                  </button>
+                  <button type="button" class="btn btn-outline-secondary btn-sm py-0" @click="rediscoverResult = null">
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card mb-3">
+          <div class="card-body">
+            <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+              <h2 class="h5 mb-0 d-flex align-items-center gap-2">
+                <FolderGit2 :size="18" aria-hidden="true" />
+                <span>Repositories ({{ store.selectedApp.repositories.length }})</span>
+              </h2>
+              <RouterLink
+                :to="`/editor?appId=${encodeURIComponent(store.selectedApp.id)}`"
+                class="btn btn-outline-secondary btn-sm py-0 px-2"
+              >
+                Manage Repositories
+              </RouterLink>
+            </div>
+
+            <p v-if="store.selectedApp.repositories.length === 0" class="text-body-secondary mb-0">
+              No repositories configured yet.
+            </p>
+
+            <div v-else class="row g-3">
+              <div v-for="repo in store.selectedApp.repositories" :key="repo.id" class="col-lg-6">
+                <div class="border rounded p-3 h-100 bg-body-tertiary">
+                  <div class="d-flex justify-content-between align-items-start gap-2 mb-2">
+                    <div>
+                      <h3 class="h6 mb-0">{{ repo.name }}</h3>
+                      <span
+                        v-if="repo.defaultBranch || repo.ide"
+                        class="small text-body-secondary d-inline-flex align-items-center gap-1"
+                      >
+                        <GitBranch v-if="repo.defaultBranch" :size="13" aria-hidden="true" />
+                        <span v-if="repo.defaultBranch">{{ repo.defaultBranch }}</span>
+                        <span v-if="repo.defaultBranch && repo.ide">•</span>
+                        <span v-if="repo.ide">IDE: {{ formatIdeName(repo.ide) }}</span>
+                      </span>
+                    </div>
+                    <span v-if="formatRepoType(repo.type)" class="badge text-bg-primary">{{ formatRepoType(repo.type) }}</span>
+                  </div>
+
+                  <div class="small mb-2">
+                    <div class="text-body-secondary">Local Path:</div>
+                    <div class="d-flex align-items-center justify-content-between gap-2">
+                      <code class="text-break">
+                        {{ store.effectiveRepoPath(repo, store.selectedApp.rootPath).path || '(not set)' }}
+                      </code>
+                      <button
+                        v-if="store.effectiveRepoPath(repo, store.selectedApp.rootPath).path"
+                        type="button"
+                        class="btn btn-outline-secondary btn-sm py-0 px-1 flex-shrink-0"
+                        :aria-label="`Copy path for ${repo.name}`"
+                        @click="copyValue(`repo:${repo.id}`, store.effectiveRepoPath(repo, store.selectedApp.rootPath).path)"
+                      >
+                        <Check v-if="copiedKey === `repo:${repo.id}`" :size="13" aria-hidden="true" />
+                        <Copy v-else :size="13" aria-hidden="true" />
+                      </button>
+                    </div>
+                    <span v-if="store.effectiveRepoPath(repo, store.selectedApp.rootPath).isOverride" class="badge text-bg-info mt-1">
+                      Personal override active
+                    </span>
+                  </div>
+
+                  <div class="d-flex flex-wrap gap-1 mb-2">
+                    <button
+                      type="button"
+                      class="btn btn-outline-primary btn-sm py-0 px-2 d-inline-flex align-items-center gap-1"
+                      @click="runAction('vsCode', { applicationId: store.selectedApp.id, repositoryId: repo.id })"
+                    >
+                      <Code2 :size="13" aria-hidden="true" />
+                      <span>VS Code</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-outline-primary btn-sm py-0 px-2"
+                      @click="runAction('visualStudio', { applicationId: store.selectedApp.id, repositoryId: repo.id })"
+                    >
+                      Visual Studio
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-outline-secondary btn-sm py-0 px-2 d-inline-flex align-items-center gap-1"
+                      @click="runAction('terminal', { applicationId: store.selectedApp.id, repositoryId: repo.id })"
+                    >
+                      <Terminal :size="13" aria-hidden="true" />
+                      <span>Terminal</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-outline-secondary btn-sm py-0 px-2 d-inline-flex align-items-center gap-1"
+                      @click="runAction('folder', { applicationId: store.selectedApp.id, repositoryId: repo.id })"
+                    >
+                      <FolderOpen :size="13" aria-hidden="true" />
+                      <span>Folder</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-outline-success btn-sm py-0 px-2 d-inline-flex align-items-center gap-1"
+                      :disabled="scanningRepoIds[repo.id]"
+                      @click="scanRepo(repo.id)"
+                    >
+                      <FolderSearch :size="13" aria-hidden="true" />
+                      <span>{{ scanningRepoIds[repo.id] ? 'Scanning...' : 'Scan' }}</span>
+                    </button>
+                  </div>
+
+                  <div v-if="buildGitHubLinks(repo.gitHubUrl, repo.defaultBranch)" class="d-flex flex-wrap gap-1 mb-2">
+                    <a
+                      :href="buildGitHubLinks(repo.gitHubUrl, repo.defaultBranch)!.repo"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="btn btn-link btn-sm py-0 px-1"
+                    >
+                      GitHub Repo
+                    </a>
+                    <a
+                      :href="buildGitHubLinks(repo.gitHubUrl, repo.defaultBranch)!.pullRequests"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="btn btn-link btn-sm py-0 px-1"
+                    >
+                      PRs
+                    </a>
+                    <a
+                      :href="buildGitHubLinks(repo.gitHubUrl, repo.defaultBranch)!.branch"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="btn btn-link btn-sm py-0 px-1"
+                    >
+                      Branch
+                    </a>
+                    <a
+                      :href="buildGitHubLinks(repo.gitHubUrl, repo.defaultBranch)!.actions"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="btn btn-link btn-sm py-0 px-1"
+                    >
+                      Actions
+                    </a>
+                  </div>
+
+                  <div v-if="repo.commands.length > 0" class="mt-2 pt-2 border-top">
+                    <div class="small fw-semibold mb-1">Saved Commands</div>
+                    <div class="d-flex flex-wrap gap-1">
+                      <button
+                        v-for="cmd in repo.commands"
+                        :key="cmd.id"
+                        type="button"
+                        class="btn btn-success btn-sm py-0 px-2 d-inline-flex align-items-center gap-1"
+                        @click="startProjectOrCommand({ repositoryId: repo.id, commandId: cmd.id })"
+                      >
+                        <Play :size="12" aria-hidden="true" />
+                        <span>{{ cmd.label }}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div v-if="scanResults[repo.id]" class="mt-2 pt-2 border-top">
+                    <div class="small fw-semibold mb-1">Discovered Projects</div>
+                    <div v-if="!scanResults[repo.id].dotNetCheck.isSatisfied && scanResults[repo.id].dotNetCheck.message" class="alert alert-warning py-1 px-2 small mb-2">
+                      {{ scanResults[repo.id].dotNetCheck.message }}
+                    </div>
+                    <div v-if="!scanResults[repo.id].nodeTool.available" class="alert alert-warning py-1 px-2 small mb-2">
+                      {{ scanResults[repo.id].nodeTool.note ?? 'Node.js was not found.' }}
+                    </div>
+
+                    <p v-if="scanResults[repo.id].projects.length === 0" class="small text-body-secondary mb-0">
+                      No .sln, .csproj, package.json, or .sqlproj files found up to depth 4.
+                    </p>
+
+                    <ul v-else class="list-group list-group-flush small">
+                      <li
+                        v-for="proj in scanResults[repo.id].projects"
+                        :key="proj.filePath"
+                        class="list-group-item px-0 py-1 bg-transparent"
+                      >
+                        <div class="d-flex flex-wrap justify-content-between align-items-center gap-2">
+                          <div>
+                            <strong>{{ proj.name }}</strong>
+                            <span class="badge text-bg-light border ms-1">{{ proj.kind }}</span>
+                            <div v-if="proj.note" class="text-body-secondary">{{ proj.note }}</div>
+                          </div>
+
+                          <div class="d-flex flex-wrap gap-1">
+                            <button
+                              v-if="proj.kind === 'solution' || proj.kind === 'dotnetFrameworkMvc' || proj.kind === 'dotnetProject'"
+                              type="button"
+                              class="btn btn-outline-primary btn-sm py-0 px-2"
+                              @click="runAction('visualStudio', { applicationId: store.selectedApp.id, repositoryId: repo.id, projectPath: proj.filePath })"
+                            >
+                              Open VS
+                            </button>
+                            <button
+                              v-if="proj.canRun && proj.kind !== 'packageJson'"
+                              type="button"
+                              class="btn btn-success btn-sm py-0 px-2 d-inline-flex align-items-center gap-1"
+                              @click="startProjectOrCommand({ repositoryId: repo.id, projectPath: proj.filePath })"
+                            >
+                              <Play :size="12" aria-hidden="true" />
+                              <span>Run</span>
+                            </button>
+                            <template v-if="proj.kind === 'packageJson'">
+                              <button
+                                v-for="script in proj.scripts"
+                                :key="script"
+                                type="button"
+                                class="btn btn-success btn-sm py-0 px-2 d-inline-flex align-items-center gap-1"
+                                @click="startProjectOrCommand({ repositoryId: repo.id, projectPath: proj.filePath, scriptName: script })"
+                              >
+                                <Play :size="12" aria-hidden="true" />
+                                <span>{{ proj.packageManager ?? 'npm' }}: {{ script }}</span>
+                              </button>
+                            </template>
+                          </div>
+                        </div>
+                      </li>
+                    </ul>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div v-if="store.selectedApp.folders && store.selectedApp.folders.length > 0" class="mt-4 pt-3 border-top">
+              <h3 class="h6 mb-2 d-flex align-items-center gap-2">
+                <Folder :size="16" aria-hidden="true" />
+                <span>Project Folders ({{ store.selectedApp.folders.length }})</span>
+              </h3>
+              <div class="row g-2">
+                <div v-for="folder in store.selectedApp.folders" :key="folder.id" class="col-md-6">
+                  <div class="border rounded p-2 bg-body-tertiary d-flex flex-wrap justify-content-between align-items-center gap-2">
+                    <div class="small">
+                      <div class="d-flex align-items-center gap-2">
+                        <strong>{{ folder.name }}</strong>
+                        <span class="badge text-bg-light border text-uppercase">{{ folder.kind || 'folder' }}</span>
+                      </div>
+                      <code class="text-break">{{ resolvePathUnderRoot(store.selectedApp.rootPath, folder.localPath) }}</code>
+                      <div v-if="folder.notes" class="text-body-secondary">{{ folder.notes }}</div>
+                    </div>
+                    <div class="d-flex gap-1">
+                      <button
+                        type="button"
+                        class="btn btn-outline-secondary btn-sm py-0 px-2"
+                        @click="runAction('folder', { applicationId: store.selectedApp.id, folderId: folder.id })"
+                      >
+                        Folder
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-outline-primary btn-sm py-0 px-2"
+                        @click="runAction('vsCode', { applicationId: store.selectedApp.id, folderId: folder.id })"
+                      >
+                        VS Code
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-outline-secondary btn-sm py-0 px-2"
+                        @click="runAction('terminal', { applicationId: store.selectedApp.id, folderId: folder.id })"
+                      >
+                        Terminal
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -647,214 +1141,6 @@ function formatRepoType(type: string): string {
               </div>
             </div>
           </template>
-        </div>
-
-        <div class="card">
-          <div class="card-body">
-            <h2 class="h5 mb-3 d-flex align-items-center gap-2">
-              <FolderGit2 :size="18" aria-hidden="true" />
-              <span>Repositories</span>
-            </h2>
-
-            <p v-if="store.selectedApp.repositories.length === 0" class="text-body-secondary mb-0">
-              No repositories configured yet.
-            </p>
-
-            <div v-else class="row g-3">
-              <div v-for="repo in store.selectedApp.repositories" :key="repo.id" class="col-lg-6">
-                <div class="border rounded p-3 h-100 bg-body-tertiary">
-                  <div class="d-flex justify-content-between align-items-start gap-2 mb-2">
-                    <div>
-                      <h3 class="h6 mb-0">{{ repo.name }}</h3>
-                      <span class="small text-body-secondary d-inline-flex align-items-center gap-1">
-                        <GitBranch :size="13" aria-hidden="true" />
-                        <span>{{ repo.defaultBranch || 'main' }} • IDE: {{ repo.ide }}</span>
-                      </span>
-                    </div>
-                    <span class="badge text-bg-primary">{{ formatRepoType(repo.type) }}</span>
-                  </div>
-
-                  <div class="small mb-2">
-                    <div class="text-body-secondary">Local Path:</div>
-                    <div class="d-flex align-items-center justify-content-between gap-2">
-                      <code class="text-break">
-                        {{ store.effectiveRepoPath(repo).path || '(not set)' }}
-                      </code>
-                      <button
-                        v-if="store.effectiveRepoPath(repo).path"
-                        type="button"
-                        class="btn btn-outline-secondary btn-sm py-0 px-1 flex-shrink-0"
-                        :aria-label="`Copy path for ${repo.name}`"
-                        @click="copyValue(`repo:${repo.id}`, store.effectiveRepoPath(repo).path)"
-                      >
-                        <Check v-if="copiedKey === `repo:${repo.id}`" :size="13" aria-hidden="true" />
-                        <Copy v-else :size="13" aria-hidden="true" />
-                      </button>
-                    </div>
-                    <span v-if="store.effectiveRepoPath(repo).isOverride" class="badge text-bg-info mt-1">
-                      Personal override active
-                    </span>
-                  </div>
-
-                  <div class="d-flex flex-wrap gap-1 mb-2">
-                    <button
-                      type="button"
-                      class="btn btn-outline-primary btn-sm py-0 px-2 d-inline-flex align-items-center gap-1"
-                      @click="runAction('vsCode', { applicationId: store.selectedApp.id, repositoryId: repo.id })"
-                    >
-                      <Code2 :size="13" aria-hidden="true" />
-                      <span>VS Code</span>
-                    </button>
-                    <button
-                      type="button"
-                      class="btn btn-outline-primary btn-sm py-0 px-2"
-                      @click="runAction('visualStudio', { applicationId: store.selectedApp.id, repositoryId: repo.id })"
-                    >
-                      Visual Studio
-                    </button>
-                    <button
-                      type="button"
-                      class="btn btn-outline-secondary btn-sm py-0 px-2 d-inline-flex align-items-center gap-1"
-                      @click="runAction('terminal', { applicationId: store.selectedApp.id, repositoryId: repo.id })"
-                    >
-                      <Terminal :size="13" aria-hidden="true" />
-                      <span>Terminal</span>
-                    </button>
-                    <button
-                      type="button"
-                      class="btn btn-outline-secondary btn-sm py-0 px-2 d-inline-flex align-items-center gap-1"
-                      @click="runAction('folder', { applicationId: store.selectedApp.id, repositoryId: repo.id })"
-                    >
-                      <FolderOpen :size="13" aria-hidden="true" />
-                      <span>Folder</span>
-                    </button>
-                    <button
-                      type="button"
-                      class="btn btn-outline-success btn-sm py-0 px-2 d-inline-flex align-items-center gap-1"
-                      :disabled="scanningRepoIds[repo.id]"
-                      @click="scanRepo(repo.id)"
-                    >
-                      <FolderSearch :size="13" aria-hidden="true" />
-                      <span>{{ scanningRepoIds[repo.id] ? 'Scanning...' : 'Scan' }}</span>
-                    </button>
-                  </div>
-
-                  <div v-if="buildGitHubLinks(repo.gitHubUrl, repo.defaultBranch)" class="d-flex flex-wrap gap-1 mb-2">
-                    <a
-                      :href="buildGitHubLinks(repo.gitHubUrl, repo.defaultBranch)!.repo"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      class="btn btn-link btn-sm py-0 px-1"
-                    >
-                      GitHub Repo
-                    </a>
-                    <a
-                      :href="buildGitHubLinks(repo.gitHubUrl, repo.defaultBranch)!.pullRequests"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      class="btn btn-link btn-sm py-0 px-1"
-                    >
-                      PRs
-                    </a>
-                    <a
-                      :href="buildGitHubLinks(repo.gitHubUrl, repo.defaultBranch)!.branch"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      class="btn btn-link btn-sm py-0 px-1"
-                    >
-                      Branch
-                    </a>
-                    <a
-                      :href="buildGitHubLinks(repo.gitHubUrl, repo.defaultBranch)!.actions"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      class="btn btn-link btn-sm py-0 px-1"
-                    >
-                      Actions
-                    </a>
-                  </div>
-
-                  <div v-if="repo.commands.length > 0" class="mt-2 pt-2 border-top">
-                    <div class="small fw-semibold mb-1">Saved Commands</div>
-                    <div class="d-flex flex-wrap gap-1">
-                      <button
-                        v-for="cmd in repo.commands"
-                        :key="cmd.id"
-                        type="button"
-                        class="btn btn-success btn-sm py-0 px-2 d-inline-flex align-items-center gap-1"
-                        @click="startProjectOrCommand({ repositoryId: repo.id, commandId: cmd.id })"
-                      >
-                        <Play :size="12" aria-hidden="true" />
-                        <span>{{ cmd.label }}</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  <div v-if="scanResults[repo.id]" class="mt-2 pt-2 border-top">
-                    <div class="small fw-semibold mb-1">Discovered Projects</div>
-                    <div v-if="!scanResults[repo.id].dotNetCheck.isSatisfied && scanResults[repo.id].dotNetCheck.message" class="alert alert-warning py-1 px-2 small mb-2">
-                      {{ scanResults[repo.id].dotNetCheck.message }}
-                    </div>
-                    <div v-if="!scanResults[repo.id].nodeTool.available" class="alert alert-warning py-1 px-2 small mb-2">
-                      {{ scanResults[repo.id].nodeTool.note ?? 'Node.js was not found.' }}
-                    </div>
-
-                    <p v-if="scanResults[repo.id].projects.length === 0" class="small text-body-secondary mb-0">
-                      No .sln, .csproj, package.json, or .sqlproj files found up to depth 4.
-                    </p>
-
-                    <ul v-else class="list-group list-group-flush small">
-                      <li
-                        v-for="proj in scanResults[repo.id].projects"
-                        :key="proj.filePath"
-                        class="list-group-item px-0 py-1 bg-transparent"
-                      >
-                        <div class="d-flex flex-wrap justify-content-between align-items-center gap-2">
-                          <div>
-                            <strong>{{ proj.name }}</strong>
-                            <span class="badge text-bg-light border ms-1">{{ proj.kind }}</span>
-                            <div v-if="proj.note" class="text-body-secondary">{{ proj.note }}</div>
-                          </div>
-
-                          <div class="d-flex flex-wrap gap-1">
-                            <button
-                              v-if="proj.kind === 'solution' || proj.kind === 'dotnetFrameworkMvc' || proj.kind === 'dotnetProject'"
-                              type="button"
-                              class="btn btn-outline-primary btn-sm py-0 px-2"
-                              @click="runAction('visualStudio', { applicationId: store.selectedApp.id, repositoryId: repo.id, projectPath: proj.filePath })"
-                            >
-                              Open VS
-                            </button>
-                            <button
-                              v-if="proj.canRun && proj.kind !== 'packageJson'"
-                              type="button"
-                              class="btn btn-success btn-sm py-0 px-2 d-inline-flex align-items-center gap-1"
-                              @click="startProjectOrCommand({ repositoryId: repo.id, projectPath: proj.filePath })"
-                            >
-                              <Play :size="12" aria-hidden="true" />
-                              <span>Run</span>
-                            </button>
-                            <template v-if="proj.kind === 'packageJson'">
-                              <button
-                                v-for="script in proj.scripts"
-                                :key="script"
-                                type="button"
-                                class="btn btn-success btn-sm py-0 px-2 d-inline-flex align-items-center gap-1"
-                                @click="startProjectOrCommand({ repositoryId: repo.id, projectPath: proj.filePath, scriptName: script })"
-                              >
-                                <Play :size="12" aria-hidden="true" />
-                                <span>{{ proj.packageManager ?? 'npm' }}: {{ script }}</span>
-                              </button>
-                            </template>
-                          </div>
-                        </div>
-                      </li>
-                    </ul>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
         </div>
       </section>
     </div>

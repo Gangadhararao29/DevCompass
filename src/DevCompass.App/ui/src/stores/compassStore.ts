@@ -4,6 +4,7 @@ import { ApiError } from '../api/client';
 import * as configApi from '../api/configApi';
 import {
   createGuid,
+  resolvePathUnderRoot,
   type AppConfig,
   type ApplicationRecord,
   type BackupEntry,
@@ -88,12 +89,12 @@ export const useCompassStore = defineStore('compass', () => {
     return state.value.favourites.includes(appId);
   }
 
-  function effectiveRepoPath(repo: RepositoryRecord): { path: string; isOverride: boolean } {
+  function effectiveRepoPath(repo: RepositoryRecord, rootPath?: string): { path: string; isOverride: boolean } {
     const override = state.value.localRepositoryPathOverrides[repo.id];
-    if (override && override.trim().length > 0) {
-      return { path: override.trim(), isOverride: true };
-    }
-    return { path: repo.localPath, isOverride: false };
+    const base = override && override.trim().length > 0 ? override.trim() : repo.localPath;
+    const isOverride = Boolean(override && override.trim().length > 0);
+    const resolved = rootPath && base ? resolvePathUnderRoot(rootPath, base) : base;
+    return { path: resolved, isOverride };
   }
 
   async function loadAll(): Promise<void> {
@@ -232,18 +233,19 @@ export const useCompassStore = defineStore('compass', () => {
 
     const sample: ApplicationRecord = {
       id: createGuid(),
-      name: 'Sample App',
-      description: 'Sample multi-tier application showing backend, frontend, and SQL repositories.',
+      name: 'Sample Project',
+      description: 'Sample multi-repository project showing UI, API, Database repositories and a project folder.',
       tags: ['sample', 'web'],
       notes: 'Synthetic sample configuration. Replace with your project details in the Editor.',
+      rootPath: 'C:\\src\\sample-project',
       repositories: [
         {
           id: backendRepoId,
           name: 'Sample API',
-          type: 'backend',
+          type: 'api',
           gitHubUrl: 'https://github.com/example-org/sample-api',
           defaultBranch: 'main',
-          localPath: 'C:\\src\\sample-api',
+          localPath: 'C:\\src\\sample-project\\api',
           ide: 'visualStudio',
           commands: [
             {
@@ -258,10 +260,10 @@ export const useCompassStore = defineStore('compass', () => {
         {
           id: frontendRepoId,
           name: 'Sample UI',
-          type: 'frontend',
+          type: 'ui',
           gitHubUrl: 'https://github.com/example-org/sample-ui',
           defaultBranch: 'main',
-          localPath: 'C:\\src\\sample-ui',
+          localPath: 'C:\\src\\sample-project\\ui',
           ide: 'vsCode',
           commands: [
             {
@@ -276,12 +278,21 @@ export const useCompassStore = defineStore('compass', () => {
         {
           id: sqlRepoId,
           name: 'Sample DB',
-          type: 'sql',
+          type: 'database',
           gitHubUrl: 'https://github.com/example-org/sample-db',
           defaultBranch: 'main',
-          localPath: 'C:\\src\\sample-db',
+          localPath: 'C:\\src\\sample-project\\db',
           ide: 'ssms',
           commands: []
+        }
+      ],
+      folders: [
+        {
+          id: createGuid(),
+          name: 'Documentation',
+          localPath: 'C:\\src\\sample-project\\docs',
+          kind: 'docs',
+          notes: 'Architecture notes and runbooks'
         }
       ],
       environments: [

@@ -47,6 +47,38 @@ export interface MasterFolderScanResult {
   projects: DiscoveredProject[];
 }
 
+export interface DiscoveredRepository {
+  name: string;
+  localPath: string;
+  relativePath: string;
+  hasGit: boolean;
+  gitHubUrl: string;
+  defaultBranch: string;
+  suggestedType: string;
+  suggestedIde: string;
+  projects: DiscoveredProject[];
+}
+
+export interface DiscoveredFolder {
+  name: string;
+  localPath: string;
+  relativePath: string;
+  kind: string;
+}
+
+export interface ProjectDiscoveryResult {
+  rootPath: string;
+  suggestedProjectName: string;
+  repositories: DiscoveredRepository[];
+  folders: DiscoveredFolder[];
+}
+
+export interface ProjectRootDiscoveryResponse {
+  discovery: ProjectDiscoveryResult;
+  createdConfig: AppConfig | null;
+  application: ApplicationRecord | null;
+}
+
 export interface MasterFolderResponse {
   scan: MasterFolderScanResult;
   createdConfig: AppConfig | null;
@@ -58,6 +90,7 @@ export interface LaunchActionRequest {
   environmentId?: string;
   resourceId?: string;
   repositoryId?: string;
+  folderId?: string;
   projectPath?: string;
   linkType?: string;
   confirmProduction?: boolean;

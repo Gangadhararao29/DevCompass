@@ -1,17 +1,20 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { FolderOpen, Plus, Save, Trash2 } from '@lucide/vue';
+import { FolderOpen, FolderSearch, Plus, Save, Trash2 } from '@lucide/vue';
 import ConfirmDialog from '../components/ConfirmDialog.vue';
+import * as actionsApi from '../api/actionsApi';
 import * as configApi from '../api/configApi';
 import { formatError, useCompassStore } from '../stores/compassStore';
 import {
   createGuid,
+  isCandidateInsideRoot,
   isSafeHttpUrl,
+  resolvePathUnderRoot,
   RESOURCE_FIELD_TEMPLATES,
   type ApplicationRecord,
   type EnvironmentRecord,
-  type RepoType,
+  type ProjectFolderRecord,
   type RepositoryRecord,
   type ResourceKind,
   type ResourceRecord
@@ -26,6 +29,8 @@ const draft = ref<ApplicationRecord>(createBlankApp());
 const tagsText = ref('');
 const validationErrors = ref<string[]>([]);
 const saveError = ref<string | null>(null);
+const discoveryMessage = ref<{ type: 'success' | 'info' | 'warning'; text: string } | null>(null);
+const discovering = ref(false);
 const conflictOccurred = ref(false);
 const deleteDialogOpen = ref(false);
 const errorSummaryRef = ref<HTMLDivElement | null>(null);
@@ -39,7 +44,9 @@ function createBlankApp(): ApplicationRecord {
     description: '',
     tags: [],
     notes: '',
+    rootPath: '',
     repositories: [],
+    folders: [],
     environments: [
       { id: createGuid(), name: 'DEV', order: 1, isProduction: false, resources: [] },
       { id: createGuid(), name: 'QA', order: 2, isProduction: false, resources: [] },
@@ -51,6 +58,7 @@ function createBlankApp(): ApplicationRecord {
 function loadFromSelection(): void {
   validationErrors.value = [];
   saveError.value = null;
+  discoveryMessage.value = null;
   conflictOccurred.value = false;
 
   const queryNew = route.query.new === '1';
@@ -67,7 +75,10 @@ function loadFromSelection(): void {
   const existing = targetId ? store.applications.find((a) => a.id === targetId) : undefined;
   if (existing) {
     isNewMode.value = false;
-    draft.value = JSON.parse(JSON.stringify(existing)) as ApplicationRecord;
+    const cloned = JSON.parse(JSON.stringify(existing)) as ApplicationRecord;
+    cloned.rootPath = cloned.rootPath ?? '';
+    cloned.folders = cloned.folders ?? [];
+    draft.value = cloned;
     tagsText.value = existing.tags.join(', ');
   } else {
     isNewMode.value = true;
@@ -85,13 +96,13 @@ watch(
 );
 
 const appNameError = computed(() => {
-  if (!draft.value.name.trim()) return 'Application name is required.';
+  if (!draft.value.name.trim()) return 'Project name is required.';
   const duplicate = store.applications.some(
     (a) =>
       a.id !== draft.value.id &&
       a.name.trim().toLowerCase() === draft.value.name.trim().toLowerCase()
   );
-  return duplicate ? 'An application with this name already exists.' : null;
+  return duplicate ? 'A project with this name already exists.' : null;
 });
 
 function startNew(): void {
@@ -102,23 +113,108 @@ function switchToApp(appId: string): void {
   void router.push(`/editor?appId=${encodeURIComponent(appId)}`);
 }
 
-function addRepository(presetType: RepoType): void {
-  const defaultLabels: Record<string, string> = {
-    backend: 'Backend',
-    frontend: 'Frontend',
-    sql: 'SQL'
-  };
-  const defaultIde =
-    presetType === 'backend' ? 'visualStudio' : presetType === 'sql' ? 'ssms' : 'vsCode';
+async function browseProjectRoot(): Promise<void> {
+  try {
+    const result = await configApi.pickFolder(draft.value.rootPath || undefined);
+    if (!result.cancelled && result.path) {
+      draft.value.rootPath = result.path;
+      if (!draft.value.name.trim()) {
+        const parts = result.path.replace(/[\\/]+$/, '').split(/[\\/]/);
+        const leaf = parts[parts.length - 1];
+        if (leaf) draft.value.name = leaf;
+      }
+    }
+  } catch (err) {
+    saveError.value = formatError(err, 'Could not open folder picker.');
+  }
+}
 
+async function discoverFromRoot(): Promise<void> {
+  const root = draft.value.rootPath.trim();
+  if (!root) {
+    saveError.value = 'Select a project root folder before running discovery.';
+    return;
+  }
+
+  saveError.value = null;
+  discoveryMessage.value = null;
+  discovering.value = true;
+  try {
+    const res = await actionsApi.discoverProjectRoot(root, draft.value.name.trim() || undefined, false);
+    const result = res.discovery;
+    draft.value.rootPath = result.rootPath;
+    if (!draft.value.name.trim()) {
+      draft.value.name = result.suggestedProjectName;
+    }
+
+    const existingRepoPaths = new Set(
+      draft.value.repositories.map((r) => resolvePathUnderRoot(result.rootPath, r.localPath).toLowerCase())
+    );
+    let addedRepos = 0;
+    for (const dRepo of result.repositories) {
+      const normalized = dRepo.localPath.replace(/[\\/]+$/, '').toLowerCase();
+      if (!existingRepoPaths.has(normalized)) {
+        draft.value.repositories.push({
+          id: createGuid(),
+          name: dRepo.name,
+          type: dRepo.suggestedType,
+          gitHubUrl: dRepo.gitHubUrl,
+          defaultBranch: dRepo.defaultBranch,
+          localPath: dRepo.localPath,
+          ide: dRepo.suggestedIde,
+          commands: []
+        });
+        existingRepoPaths.add(normalized);
+        addedRepos++;
+      }
+    }
+
+    const existingFolderPaths = new Set(
+      draft.value.folders.map((f) => resolvePathUnderRoot(result.rootPath, f.localPath).toLowerCase())
+    );
+    let addedFolders = 0;
+    for (const dFolder of result.folders) {
+      const normalized = dFolder.localPath.replace(/[\\/]+$/, '').toLowerCase();
+      if (!existingFolderPaths.has(normalized)) {
+        draft.value.folders.push({
+          id: createGuid(),
+          name: dFolder.name,
+          localPath: dFolder.localPath,
+          kind: dFolder.kind,
+          notes: ''
+        });
+        existingFolderPaths.add(normalized);
+        addedFolders++;
+      }
+    }
+
+    if (addedRepos === 0 && addedFolders === 0) {
+      discoveryMessage.value = {
+        type: 'info',
+        text: `Scanned '${result.rootPath}': all ${result.repositories.length} repository/repositories and ${result.folders.length} folder(s) are already in this project.`
+      };
+    } else {
+      discoveryMessage.value = {
+        type: 'success',
+        text: `Added ${addedRepos} repository/repositories and ${addedFolders} project folder(s) from '${result.rootPath}'.`
+      };
+    }
+  } catch (err) {
+    saveError.value = formatError(err, 'Project discovery failed.');
+  } finally {
+    discovering.value = false;
+  }
+}
+
+function addRepository(): void {
   const newRepo: RepositoryRecord = {
     id: createGuid(),
-    name: defaultLabels[presetType] ?? 'Repository',
-    type: presetType,
+    name: '',
+    type: '',
     gitHubUrl: '',
-    defaultBranch: 'main',
+    defaultBranch: '',
     localPath: '',
-    ide: defaultIde,
+    ide: '',
     commands: []
   };
   draft.value.repositories.push(newRepo);
@@ -130,9 +226,61 @@ function removeRepository(index: number): void {
 
 async function browseRepoFolder(repo: RepositoryRecord): Promise<void> {
   try {
-    const result = await configApi.pickFolder(repo.localPath || undefined);
+    const initial = repo.localPath
+      ? resolvePathUnderRoot(draft.value.rootPath, repo.localPath)
+      : draft.value.rootPath || undefined;
+    const result = await configApi.pickFolder(initial);
     if (!result.cancelled && result.path) {
+      if (draft.value.rootPath.trim() && !isCandidateInsideRoot(draft.value.rootPath, result.path)) {
+        saveError.value = `Selected folder '${result.path}' is outside the project root '${draft.value.rootPath}'.`;
+        return;
+      }
+      saveError.value = null;
       repo.localPath = result.path;
+      if (!repo.name.trim()) {
+        const parts = result.path.replace(/[\\/]+$/, '').split(/[\\/]/);
+        const leaf = parts[parts.length - 1];
+        if (leaf) repo.name = leaf;
+      }
+    }
+  } catch (err) {
+    saveError.value = formatError(err, 'Could not open folder picker.');
+  }
+}
+
+function addProjectFolder(): void {
+  const folder: ProjectFolderRecord = {
+    id: createGuid(),
+    name: '',
+    localPath: '',
+    kind: 'folder',
+    notes: ''
+  };
+  draft.value.folders.push(folder);
+}
+
+function removeProjectFolder(index: number): void {
+  draft.value.folders.splice(index, 1);
+}
+
+async function browseProjectFolder(folder: ProjectFolderRecord): Promise<void> {
+  try {
+    const initial = folder.localPath
+      ? resolvePathUnderRoot(draft.value.rootPath, folder.localPath)
+      : draft.value.rootPath || undefined;
+    const result = await configApi.pickFolder(initial);
+    if (!result.cancelled && result.path) {
+      if (draft.value.rootPath.trim() && !isCandidateInsideRoot(draft.value.rootPath, result.path)) {
+        saveError.value = `Selected folder '${result.path}' is outside the project root '${draft.value.rootPath}'.`;
+        return;
+      }
+      saveError.value = null;
+      folder.localPath = result.path;
+      if (!folder.name.trim()) {
+        const parts = result.path.replace(/[\\/]+$/, '').split(/[\\/]/);
+        const leaf = parts[parts.length - 1];
+        if (leaf) folder.name = leaf;
+      }
     }
   } catch (err) {
     saveError.value = formatError(err, 'Could not open folder picker.');
@@ -140,11 +288,12 @@ async function browseRepoFolder(repo: RepositoryRecord): Promise<void> {
 }
 
 function addCommand(repo: RepositoryRecord): void {
+  const isUi = repo.type === 'ui' || repo.type === 'frontend';
   repo.commands.push({
     id: createGuid(),
     label: 'Run',
-    executable: repo.type === 'frontend' ? 'npm' : 'dotnet',
-    arguments: repo.type === 'frontend' ? ['run', 'dev'] : ['run'],
+    executable: isUi ? 'npm' : 'dotnet',
+    arguments: isUi ? ['run', 'dev'] : ['run'],
     workingDirectory: ''
   });
 }
@@ -210,17 +359,46 @@ function validateForm(): string[] {
     errors.push(appNameError.value);
   }
 
+  const root = draft.value.rootPath.trim();
+
   for (const repo of draft.value.repositories) {
+    const repoLabel = repo.name.trim() || 'unnamed';
     if (!repo.name.trim()) {
       errors.push('Every repository must have a name.');
     }
-    if (repo.gitHubUrl.trim() && !isSafeHttpUrl(repo.gitHubUrl)) {
-      errors.push(`Repository "${repo.name || 'unnamed'}" GitHub URL must use http or https.`);
+    if (!repo.localPath.trim()) {
+      errors.push(`Repository "${repoLabel}" must have a local folder path.`);
+    } else if (root && !isCandidateInsideRoot(root, repo.localPath)) {
+      errors.push(`Repository "${repoLabel}" path must stay inside the project root folder.`);
     }
+
+    if (repo.gitHubUrl.trim() && !isSafeHttpUrl(repo.gitHubUrl)) {
+      errors.push(`Repository "${repoLabel}" GitHub URL must use http or https.`);
+    }
+
+    const repoRoot = root && repo.localPath.trim()
+      ? resolvePathUnderRoot(root, repo.localPath)
+      : repo.localPath.trim();
+
     for (const cmd of repo.commands) {
       if (!cmd.label.trim()) {
-        errors.push(`Command in repository "${repo.name}" requires a label.`);
+        errors.push(`Command in repository "${repoLabel}" requires a label.`);
       }
+      if (cmd.workingDirectory.trim() && repoRoot && !isCandidateInsideRoot(repoRoot, cmd.workingDirectory)) {
+        errors.push(`Command "${cmd.label || 'unnamed'}" working directory must stay inside repository "${repoLabel}".`);
+      }
+    }
+  }
+
+  for (const folder of draft.value.folders) {
+    const folderLabel = folder.name.trim() || 'unnamed';
+    if (!folder.name.trim()) {
+      errors.push('Every project folder must have a name.');
+    }
+    if (!folder.localPath.trim()) {
+      errors.push(`Project folder "${folderLabel}" must have a local folder path.`);
+    } else if (root && !isCandidateInsideRoot(root, folder.localPath)) {
+      errors.push(`Project folder "${folderLabel}" path must stay inside the project root folder.`);
     }
   }
 
@@ -268,6 +446,7 @@ async function handleSubmit(): Promise<void> {
     name: draft.value.name.trim(),
     description: draft.value.description.trim(),
     notes: draft.value.notes.trim(),
+    rootPath: draft.value.rootPath.trim(),
     tags: tagsText.value
       .split(',')
       .map((t) => t.trim())
@@ -280,7 +459,7 @@ async function handleSubmit(): Promise<void> {
     await router.push('/');
     void saved;
   } catch (err) {
-    const msg = formatError(err, 'Failed to save application.');
+    const msg = formatError(err, 'Failed to save project.');
     saveError.value = msg;
     if (msg.toLowerCase().includes('conflict')) {
       conflictOccurred.value = true;
@@ -294,7 +473,7 @@ async function confirmDelete(): Promise<void> {
     await store.removeApplication(draft.value.id);
     await router.push('/');
   } catch (err) {
-    saveError.value = formatError(err, 'Failed to delete application.');
+    saveError.value = formatError(err, 'Failed to delete project.');
   }
 }
 
@@ -307,9 +486,9 @@ async function reloadAfterConflict(): Promise<void> {
 <template>
   <section class="container-lg py-4">
     <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
-      <h1 class="h3 mb-0">{{ isNewMode ? 'New Application' : `Edit: ${draft.name || 'Application'}` }}</h1>
+      <h1 class="h3 mb-0">{{ isNewMode ? 'New Project' : `Edit Project: ${draft.name || 'Project'}` }}</h1>
       <div class="d-flex flex-wrap align-items-center gap-2">
-        <label for="editor-app-select" class="visually-hidden">Select application to edit</label>
+        <label for="editor-app-select" class="visually-hidden">Select project to edit</label>
         <select
           id="editor-app-select"
           class="form-select form-select-sm"
@@ -317,7 +496,7 @@ async function reloadAfterConflict(): Promise<void> {
           :value="isNewMode ? '' : draft.id"
           @change="(e) => { const v = (e.target as HTMLSelectElement).value; if (v) switchToApp(v); }"
         >
-          <option value="" disabled>Select existing app...</option>
+          <option value="" disabled>Select existing project...</option>
           <option v-for="app in store.applications" :key="app.id" :value="app.id">
             {{ app.name }}
           </option>
@@ -325,7 +504,7 @@ async function reloadAfterConflict(): Promise<void> {
 
         <button type="button" class="btn btn-outline-primary btn-sm d-inline-flex align-items-center gap-1" @click="startNew()">
           <Plus :size="15" aria-hidden="true" />
-          <span>New App</span>
+          <span>New Project</span>
         </button>
       </div>
     </div>
@@ -350,13 +529,17 @@ async function reloadAfterConflict(): Promise<void> {
       </button>
     </div>
 
+    <div v-if="discoveryMessage" class="alert" :class="`alert-${discoveryMessage.type}`" role="status">
+      {{ discoveryMessage.text }}
+    </div>
+
     <form novalidate @submit.prevent="handleSubmit">
       <div class="card mb-4">
         <div class="card-body">
-          <h2 class="h5 mb-3">Application Details</h2>
+          <h2 class="h5 mb-3">Project Details</h2>
           <div class="row g-3">
             <div class="col-md-6">
-              <label for="app-name" class="form-label">Name <span aria-hidden="true">*</span></label>
+              <label for="app-name" class="form-label">Project Name <span aria-hidden="true">*</span></label>
               <input
                 id="app-name"
                 v-model="draft.name"
@@ -369,6 +552,34 @@ async function reloadAfterConflict(): Promise<void> {
             <div class="col-md-6">
               <label for="app-tags" class="form-label">Tags (comma-separated)</label>
               <input id="app-tags" v-model="tagsText" type="text" class="form-control" placeholder="web, internal, dotnet" />
+            </div>
+            <div class="col-12">
+              <label for="app-root-path" class="form-label">Project Root Folder</label>
+              <div class="input-group">
+                <input
+                  id="app-root-path"
+                  v-model="draft.rootPath"
+                  type="text"
+                  class="form-control"
+                  placeholder="e.g. D:\Code\CompanyProject"
+                />
+                <button type="button" class="btn btn-outline-secondary d-inline-flex align-items-center gap-1" @click="browseProjectRoot()">
+                  <FolderOpen :size="15" aria-hidden="true" />
+                  <span>Browse</span>
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-outline-primary d-inline-flex align-items-center gap-1"
+                  :disabled="discovering || !draft.rootPath.trim()"
+                  @click="discoverFromRoot()"
+                >
+                  <FolderSearch :size="15" aria-hidden="true" />
+                  <span>{{ discovering ? 'Discovering...' : isNewMode ? 'Discover Repositories' : 'Rediscover Repositories' }}</span>
+                </button>
+              </div>
+              <div class="form-text">
+                All repositories and project folders under this project are restricted to this root folder.
+              </div>
             </div>
             <div class="col-12">
               <label for="app-desc" class="form-label">Description</label>
@@ -385,16 +596,20 @@ async function reloadAfterConflict(): Promise<void> {
       <div class="card mb-4">
         <div class="card-body">
           <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
-            <h2 class="h5 mb-0">Repositories (Backend / Frontend / SQL)</h2>
-            <div class="d-flex flex-wrap gap-2">
-              <button type="button" class="btn btn-outline-primary btn-sm" @click="addRepository('backend')">+ Backend</button>
-              <button type="button" class="btn btn-outline-primary btn-sm" @click="addRepository('frontend')">+ Frontend</button>
-              <button type="button" class="btn btn-outline-primary btn-sm" @click="addRepository('sql')">+ SQL</button>
+            <div>
+              <h2 class="h5 mb-0">Repositories</h2>
+              <p class="small text-body-secondary mb-0">
+                Add one or many repositories under this project. Only Name and Local Folder Path are required.
+              </p>
             </div>
+            <button type="button" class="btn btn-outline-primary btn-sm d-inline-flex align-items-center gap-1" @click="addRepository()">
+              <Plus :size="15" aria-hidden="true" />
+              <span>Add Repository</span>
+            </button>
           </div>
 
           <p v-if="draft.repositories.length === 0" class="text-body-secondary mb-0">
-            No repositories added yet. Use the buttons above to add Backend, Frontend, or SQL repositories.
+            No repositories added yet. Select a Project Root Folder above and click <strong>Discover Repositories</strong>, or click <strong>Add Repository</strong>.
           </p>
 
           <div v-for="(repo, rIdx) in draft.repositories" :key="repo.id" class="border rounded p-3 mb-3 bg-body-tertiary">
@@ -405,23 +620,29 @@ async function reloadAfterConflict(): Promise<void> {
 
             <div class="row g-2">
               <div class="col-md-4">
-                <label :for="`repo-name-${repo.id}`" class="form-label small">Name</label>
-                <input :id="`repo-name-${repo.id}`" v-model="repo.name" type="text" class="form-control form-control-sm" required />
+                <label :for="`repo-name-${repo.id}`" class="form-label small">Repository Name <span aria-hidden="true">*</span></label>
+                <input :id="`repo-name-${repo.id}`" v-model="repo.name" type="text" class="form-control form-control-sm" required placeholder="e.g. UI, API, MainRepo" />
               </div>
               <div class="col-md-3">
-                <label :for="`repo-type-${repo.id}`" class="form-label small">Type</label>
+                <label :for="`repo-type-${repo.id}`" class="form-label small">Type / Role (optional)</label>
                 <select :id="`repo-type-${repo.id}`" v-model="repo.type" class="form-select form-select-sm">
-                  <option value="backend">Backend</option>
-                  <option value="frontend">Frontend</option>
-                  <option value="sql">SQL</option>
-                  <option value="api">API</option>
+                  <option value="">Unspecified</option>
                   <option value="ui">UI</option>
+                  <option value="api">API</option>
+                  <option value="database">Database</option>
+                  <option value="worker">Worker</option>
+                  <option value="shared-library">Shared Library</option>
                   <option value="other">Other</option>
+                  <option v-if="repo.type === 'backend'" value="backend">Backend (legacy)</option>
+                  <option v-if="repo.type === 'frontend'" value="frontend">Frontend (legacy)</option>
+                  <option v-if="repo.type === 'sql'" value="sql">SQL (legacy)</option>
+                  <option v-if="repo.type === 'shared'" value="shared">Shared (legacy)</option>
                 </select>
               </div>
               <div class="col-md-3">
-                <label :for="`repo-ide-${repo.id}`" class="form-label small">IDE</label>
+                <label :for="`repo-ide-${repo.id}`" class="form-label small">Default IDE (optional)</label>
                 <select :id="`repo-ide-${repo.id}`" v-model="repo.ide" class="form-select form-select-sm">
+                  <option value="">Not set</option>
                   <option value="visualStudio">Visual Studio</option>
                   <option value="vsCode">VS Code</option>
                   <option value="ssms">SSMS</option>
@@ -429,40 +650,53 @@ async function reloadAfterConflict(): Promise<void> {
                 </select>
               </div>
               <div class="col-md-2">
-                <label :for="`repo-branch-${repo.id}`" class="form-label small">Branch</label>
-                <input :id="`repo-branch-${repo.id}`" v-model="repo.defaultBranch" type="text" class="form-control form-control-sm" />
+                <label :for="`repo-branch-${repo.id}`" class="form-label small">Branch (optional)</label>
+                <input :id="`repo-branch-${repo.id}`" v-model="repo.defaultBranch" type="text" class="form-control form-control-sm" placeholder="main" />
               </div>
               <div class="col-md-6">
-                <label :for="`repo-path-${repo.id}`" class="form-label small">Local Folder</label>
+                <label :for="`repo-path-${repo.id}`" class="form-label small">Local Folder Path <span aria-hidden="true">*</span></label>
                 <div class="input-group input-group-sm">
-                  <input :id="`repo-path-${repo.id}`" v-model="repo.localPath" type="text" class="form-control" />
+                  <input
+                    :id="`repo-path-${repo.id}`"
+                    v-model="repo.localPath"
+                    type="text"
+                    class="form-control"
+                    required
+                    :placeholder="draft.rootPath ? `${draft.rootPath}\\... or relative subfolder` : 'e.g. D:\\Code\\Project\\UI'"
+                  />
                   <button type="button" class="btn btn-outline-secondary d-inline-flex align-items-center gap-1" @click="browseRepoFolder(repo)">
                     <FolderOpen :size="14" aria-hidden="true" />
                     <span>Browse</span>
                   </button>
                 </div>
+                <div
+                  v-if="draft.rootPath.trim() && repo.localPath.trim() && !isCandidateInsideRoot(draft.rootPath, repo.localPath)"
+                  class="text-danger small mt-1"
+                >
+                  Path must stay inside the project root folder.
+                </div>
               </div>
               <div class="col-md-6">
-                <label :for="`repo-gh-${repo.id}`" class="form-label small">GitHub URL</label>
+                <label :for="`repo-gh-${repo.id}`" class="form-label small">GitHub URL (optional)</label>
                 <input :id="`repo-gh-${repo.id}`" v-model="repo.gitHubUrl" type="url" class="form-control form-control-sm" placeholder="https://github.com/org/repo" />
               </div>
             </div>
 
             <div class="mt-3">
               <div class="d-flex justify-content-between align-items-center mb-1">
-                <span class="small fw-semibold">Run Commands</span>
+                <span class="small fw-semibold">Run Commands (optional)</span>
                 <button type="button" class="btn btn-outline-secondary btn-sm py-0" @click="addCommand(repo)">+ Command</button>
               </div>
               <div v-for="(cmd, cIdx) in repo.commands" :key="cmd.id" class="row g-2 align-items-end mb-2">
-                <div class="col-md-3">
+                <div class="col-md-2">
                   <label :for="`cmd-lbl-${cmd.id}`" class="form-label small mb-0">Label</label>
                   <input :id="`cmd-lbl-${cmd.id}`" v-model="cmd.label" type="text" class="form-control form-control-sm" />
                 </div>
-                <div class="col-md-3">
+                <div class="col-md-2">
                   <label :for="`cmd-exe-${cmd.id}`" class="form-label small mb-0">Executable</label>
                   <input :id="`cmd-exe-${cmd.id}`" v-model="cmd.executable" type="text" class="form-control form-control-sm" />
                 </div>
-                <div class="col-md-5">
+                <div class="col-md-4">
                   <label :for="`cmd-args-${cmd.id}`" class="form-label small mb-0">Arguments (space-separated)</label>
                   <input
                     :id="`cmd-args-${cmd.id}`"
@@ -472,11 +706,79 @@ async function reloadAfterConflict(): Promise<void> {
                     @input="(e) => { cmd.arguments = (e.target as HTMLInputElement).value.trim().split(/\s+/).filter(Boolean); }"
                   />
                 </div>
+                <div class="col-md-3">
+                  <label :for="`cmd-wd-${cmd.id}`" class="form-label small mb-0">Working Dir (optional)</label>
+                  <input
+                    :id="`cmd-wd-${cmd.id}`"
+                    v-model="cmd.workingDirectory"
+                    type="text"
+                    class="form-control form-control-sm"
+                    placeholder="Relative to repo root"
+                  />
+                </div>
                 <div class="col-md-1">
                   <button type="button" class="btn btn-outline-danger btn-sm w-100" aria-label="Remove command" @click="repo.commands.splice(cIdx, 1)">
                     ×
                   </button>
                 </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card mb-4">
+        <div class="card-body">
+          <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+            <div>
+              <h2 class="h5 mb-0">Project Folders &amp; Resources (optional)</h2>
+              <p class="small text-body-secondary mb-0">
+                Non-repository folders under the project root (such as Documentation, Scripts, or Config).
+              </p>
+            </div>
+            <button type="button" class="btn btn-outline-primary btn-sm d-inline-flex align-items-center gap-1" @click="addProjectFolder()">
+              <Plus :size="15" aria-hidden="true" />
+              <span>Add Folder</span>
+            </button>
+          </div>
+
+          <p v-if="draft.folders.length === 0" class="text-body-secondary mb-0">
+            No extra project folders configured.
+          </p>
+
+          <div v-for="(folder, fIdx) in draft.folders" :key="folder.id" class="border rounded p-3 mb-2 bg-body-tertiary">
+            <div class="row g-2 align-items-end">
+              <div class="col-md-3">
+                <label :for="`pf-name-${folder.id}`" class="form-label small mb-0">Name <span aria-hidden="true">*</span></label>
+                <input :id="`pf-name-${folder.id}`" v-model="folder.name" type="text" class="form-control form-control-sm" placeholder="e.g. Documentation" />
+              </div>
+              <div class="col-md-2">
+                <label :for="`pf-kind-${folder.id}`" class="form-label small mb-0">Kind</label>
+                <select :id="`pf-kind-${folder.id}`" v-model="folder.kind" class="form-select form-select-sm">
+                  <option value="folder">Folder</option>
+                  <option value="docs">Docs</option>
+                  <option value="scripts">Scripts</option>
+                  <option value="config">Config</option>
+                  <option value="other">Other</option>
+                </select>
+              </div>
+              <div class="col-md-4">
+                <label :for="`pf-path-${folder.id}`" class="form-label small mb-0">Local Folder Path <span aria-hidden="true">*</span></label>
+                <div class="input-group input-group-sm">
+                  <input :id="`pf-path-${folder.id}`" v-model="folder.localPath" type="text" class="form-control" />
+                  <button type="button" class="btn btn-outline-secondary" @click="browseProjectFolder(folder)">
+                    <FolderOpen :size="14" aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+              <div class="col-md-2">
+                <label :for="`pf-notes-${folder.id}`" class="form-label small mb-0">Notes</label>
+                <input :id="`pf-notes-${folder.id}`" v-model="folder.notes" type="text" class="form-control form-control-sm" />
+              </div>
+              <div class="col-md-1 text-end">
+                <button type="button" class="btn btn-outline-danger btn-sm w-100" aria-label="Remove project folder" @click="removeProjectFolder(fIdx)">
+                  ×
+                </button>
               </div>
             </div>
           </div>
@@ -597,7 +899,7 @@ async function reloadAfterConflict(): Promise<void> {
           @click="deleteDialogOpen = true"
         >
           <Trash2 :size="16" aria-hidden="true" />
-          <span>Delete Application</span>
+          <span>Delete Project</span>
         </button>
         <span v-else />
 
@@ -605,7 +907,7 @@ async function reloadAfterConflict(): Promise<void> {
           <button type="button" class="btn btn-outline-secondary" @click="router.push('/')">Cancel</button>
           <button type="submit" class="btn btn-primary d-inline-flex align-items-center gap-1" :disabled="store.saving">
             <Save :size="16" aria-hidden="true" />
-            <span>{{ store.saving ? 'Saving...' : 'Save Application' }}</span>
+            <span>{{ store.saving ? 'Saving...' : 'Save Project' }}</span>
           </button>
         </div>
       </div>
@@ -613,7 +915,7 @@ async function reloadAfterConflict(): Promise<void> {
 
     <ConfirmDialog
       :open="deleteDialogOpen"
-      title="Delete Application"
+      title="Delete Project"
       :message="`Delete '${draft.name}' from DevCompass? A backup of config.json will be created before saving.`"
       confirm-label="Delete"
       :danger="true"

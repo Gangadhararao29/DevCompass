@@ -211,6 +211,7 @@ public sealed class StorageService : IDisposable
             var parsed = JsonSerializer.Deserialize<AppConfig>(backupJson, JsonOptions)
                 ?? throw new StorageValidationException(["Selected backup is empty or invalid."]);
 
+            ConfigMigrator.MigrateInPlace(parsed);
             var errors = ConfigValidator.NormalizeAndValidateConfig(parsed);
             if (errors.Count > 0)
             {
@@ -404,6 +405,7 @@ public sealed class StorageService : IDisposable
             }
 
             parsed.Applications ??= [];
+            ConfigMigrator.MigrateInPlace(parsed);
             return new ConfigLoadResult(false, null, parsed, backups);
         }
         catch (Exception ex) when (ex is JsonException or IOException)
@@ -570,6 +572,11 @@ public sealed class StorageService : IDisposable
         if (parsed is null)
         {
             return new ImportPreviewResult(false, ["Import JSON deserialized to null."], [], [], [], 0, null);
+        }
+
+        if (ConfigMigrator.MigrateInPlace(parsed))
+        {
+            warnings.Add("Migrated legacy configuration fields (empty placeholder repositories / project root metadata).");
         }
 
         var errors = ConfigValidator.NormalizeAndValidateConfig(parsed);

@@ -21,6 +21,7 @@ public sealed record LaunchActionRequest(
     string? EnvironmentId = null,
     string? ResourceId = null,
     string? RepositoryId = null,
+    string? FolderId = null,
     string? ProjectPath = null,
     string? LinkType = null,
     bool ConfirmProduction = false);
@@ -150,7 +151,11 @@ public sealed class LaunchService
         if (!string.IsNullOrWhiteSpace(request.RepositoryId))
         {
             var repo = RequireRepository(app, request.RepositoryId);
-            folderPath = ResolveRepositoryPath(repo, state);
+            folderPath = ResolveRepositoryPath(app, repo, state);
+        }
+        else if (!string.IsNullOrWhiteSpace(request.FolderId))
+        {
+            folderPath = ResolveProjectFolderOrRootPath(app, request.FolderId);
         }
         else if (!string.IsNullOrWhiteSpace(request.ResourceId))
         {
@@ -182,15 +187,15 @@ public sealed class LaunchService
         CancellationToken ct)
     {
         var repo = RequireRepository(app, request.RepositoryId);
-        var repoPath = RequireExistingDirectory(ResolveRepositoryPath(repo, state), $"Repository '{repo.Name}'");
+        var repoPath = RequireExistingDirectory(ResolveRepositoryPath(app, repo, state), $"Repository '{repo.Name}'");
 
         string targetPath;
         if (!string.IsNullOrWhiteSpace(request.ProjectPath))
         {
-            var candidate = Path.GetFullPath(request.ProjectPath);
-            if (!IsPathInside(candidate, repoPath) || !File.Exists(candidate))
+            if (!PathGuard.TryResolveInsideRoot(repoPath, request.ProjectPath, out var candidate, out var pathError) ||
+                !File.Exists(candidate))
             {
-                throw new ActionValidationException("Selected solution/project file does not exist inside the repository folder.");
+                throw new ActionValidationException(pathError ?? "Selected solution/project file does not exist inside the repository folder.");
             }
             var ext = Path.GetExtension(candidate);
             if (!ext.Equals(".sln", StringComparison.OrdinalIgnoreCase) &&
@@ -228,8 +233,18 @@ public sealed class LaunchService
         LaunchActionRequest request,
         CancellationToken ct)
     {
-        var repo = RequireRepository(app, request.RepositoryId);
-        var repoPath = RequireExistingDirectory(ResolveRepositoryPath(repo, state), $"Repository '{repo.Name}'");
+        string targetName;
+        string targetPath;
+        if (!string.IsNullOrWhiteSpace(request.FolderId))
+        {
+            (targetName, targetPath) = ResolveProjectFolderOrRootTarget(app, request.FolderId);
+        }
+        else
+        {
+            var repo = RequireRepository(app, request.RepositoryId);
+            targetName = repo.Name;
+            targetPath = RequireExistingDirectory(ResolveRepositoryPath(app, repo, state), $"Repository '{repo.Name}'");
+        }
 
         var code = await _toolDetector.DetectSingleAsync("vsCode", state, ct).ConfigureAwait(false);
         if (!code.Available || string.IsNullOrEmpty(code.ResolvedPath))
@@ -238,9 +253,9 @@ public sealed class LaunchService
         }
 
         var psi = new ProcessStartInfo(code.ResolvedPath) { UseShellExecute = false };
-        psi.ArgumentList.Add(repoPath);
+        psi.ArgumentList.Add(targetPath);
         _processStarter.Start(psi);
-        return new LaunchActionResult(true, $"Opened '{repo.Name}' in VS Code.");
+        return new LaunchActionResult(true, $"Opened '{targetName}' in VS Code.");
     }
 
     private async Task<LaunchActionResult> LaunchTerminalAsync(
@@ -249,8 +264,16 @@ public sealed class LaunchService
         LaunchActionRequest request,
         CancellationToken ct)
     {
-        var repo = RequireRepository(app, request.RepositoryId);
-        var repoPath = RequireExistingDirectory(ResolveRepositoryPath(repo, state), $"Repository '{repo.Name}'");
+        string targetPath;
+        if (!string.IsNullOrWhiteSpace(request.FolderId))
+        {
+            (_, targetPath) = ResolveProjectFolderOrRootTarget(app, request.FolderId);
+        }
+        else
+        {
+            var repo = RequireRepository(app, request.RepositoryId);
+            targetPath = RequireExistingDirectory(ResolveRepositoryPath(app, repo, state), $"Repository '{repo.Name}'");
+        }
 
         var terminal = await _toolDetector.DetectSingleAsync("terminal", state, ct).ConfigureAwait(false);
         if (!terminal.Available || string.IsNullOrEmpty(terminal.ResolvedPath))
@@ -261,13 +284,13 @@ public sealed class LaunchService
         var psi = new ProcessStartInfo(terminal.ResolvedPath)
         {
             UseShellExecute = false,
-            WorkingDirectory = repoPath
+            WorkingDirectory = targetPath
         };
 
         if (Path.GetFileName(terminal.ResolvedPath).Equals("wt.exe", StringComparison.OrdinalIgnoreCase))
         {
             psi.ArgumentList.Add("-d");
-            psi.ArgumentList.Add(repoPath);
+            psi.ArgumentList.Add(targetPath);
         }
         else if (Path.GetFileName(terminal.ResolvedPath).Contains("powershell", StringComparison.OrdinalIgnoreCase) ||
                  Path.GetFileName(terminal.ResolvedPath).Equals("pwsh.exe", StringComparison.OrdinalIgnoreCase))
@@ -276,7 +299,7 @@ public sealed class LaunchService
         }
 
         _processStarter.Start(psi);
-        return new LaunchActionResult(true, $"Opened terminal in '{repoPath}'.");
+        return new LaunchActionResult(true, $"Opened terminal in '{targetPath}'.");
     }
 
     private async Task<LaunchActionResult> LaunchSsmsAsync(
@@ -409,9 +432,65 @@ public sealed class LaunchService
     {
         if (state.LocalRepositoryPathOverrides.TryGetValue(repo.Id, out var ov) && !string.IsNullOrWhiteSpace(ov))
         {
-            return ov.Trim();
+            return ov.Trim().Trim('"');
         }
-        return repo.LocalPath.Trim();
+        return repo.LocalPath.Trim().Trim('"');
+    }
+
+    public static string ResolveRepositoryPath(ApplicationRecord app, RepositoryRecord repo, UserState state)
+    {
+        var rawPath = ResolveRepositoryPath(repo, state);
+        if (string.IsNullOrWhiteSpace(app.RootPath))
+        {
+            return rawPath;
+        }
+
+        if (!PathGuard.TryResolveInsideRoot(app.RootPath, rawPath, out var resolved, out var error))
+        {
+            throw new ActionValidationException(error ?? $"Repository '{repo.Name}' path escapes project root '{app.RootPath}'.");
+        }
+
+        return resolved;
+    }
+
+    private static string ResolveProjectFolderOrRootPath(ApplicationRecord app, string folderId)
+    {
+        if (string.Equals(folderId, "__root__", StringComparison.OrdinalIgnoreCase))
+        {
+            if (string.IsNullOrWhiteSpace(app.RootPath))
+            {
+                throw new ActionValidationException($"Project '{app.Name}' has no root folder configured.");
+            }
+            if (!PathGuard.TryNormalizeRootPath(app.RootPath, out var root, out var err))
+            {
+                throw new ActionValidationException(err ?? "Project root folder is invalid.");
+            }
+            return root;
+        }
+
+        var folder = app.Folders.FirstOrDefault(f => string.Equals(f.Id, folderId, StringComparison.OrdinalIgnoreCase))
+            ?? throw new ActionValidationException("Project folder was not found.", 404);
+
+        if (string.IsNullOrWhiteSpace(app.RootPath))
+        {
+            return folder.LocalPath.Trim().Trim('"');
+        }
+
+        if (!PathGuard.TryResolveInsideRoot(app.RootPath, folder.LocalPath, out var resolved, out var error))
+        {
+            throw new ActionValidationException(error ?? $"Project folder '{folder.Name}' escapes project root.");
+        }
+
+        return resolved;
+    }
+
+    private static (string Name, string FullPath) ResolveProjectFolderOrRootTarget(ApplicationRecord app, string folderId)
+    {
+        var path = RequireExistingDirectory(ResolveProjectFolderOrRootPath(app, folderId), "Project folder");
+        var name = string.Equals(folderId, "__root__", StringComparison.OrdinalIgnoreCase)
+            ? app.Name
+            : app.Folders.First(f => string.Equals(f.Id, folderId, StringComparison.OrdinalIgnoreCase)).Name;
+        return (name, path);
     }
 
     private static RepositoryRecord RequireRepository(ApplicationRecord app, string? repositoryId)
@@ -446,14 +525,6 @@ public sealed class LaunchService
             throw new ActionValidationException($"{label} folder does not exist: '{full}'.", 404);
         }
         return full;
-    }
-
-    private static bool IsPathInside(string candidatePath, string rootPath)
-    {
-        var fullCandidate = Path.GetFullPath(candidatePath);
-        var fullRoot = Path.GetFullPath(rootPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-            + Path.DirectorySeparatorChar;
-        return fullCandidate.StartsWith(fullRoot, StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsIgnoredBuildPath(string path)

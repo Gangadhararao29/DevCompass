@@ -5,6 +5,8 @@ import type {
   LaunchActionRequest,
   LaunchActionResult,
   MasterFolderResponse,
+  ProjectDiscoveryResult,
+  ProjectRootDiscoveryResponse,
   RepositoryScanResult,
   RunOutputLine,
   RunSummary,
@@ -72,6 +74,32 @@ export async function executeAction(
 
 export async function scanRepository(repositoryId: string): Promise<RepositoryScanResult> {
   return apiFetch<RepositoryScanResult>(`/api/repositories/${encodeURIComponent(repositoryId)}/scan`, {
+    method: 'POST'
+  });
+}
+
+export async function discoverProjectRoot(
+  rootPath: string,
+  appName?: string,
+  createApplication = false,
+  includeFolders = true,
+  expectedRevision?: number
+): Promise<ProjectRootDiscoveryResponse> {
+  return apiFetch<ProjectRootDiscoveryResponse>('/api/discovery/project-root', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      rootPath,
+      appName: appName ?? null,
+      createApplication,
+      includeFolders,
+      expectedRevision: expectedRevision ?? null
+    })
+  });
+}
+
+export async function rediscoverProject(applicationId: string): Promise<ProjectDiscoveryResult> {
+  return apiFetch<ProjectDiscoveryResult>(`/api/applications/${encodeURIComponent(applicationId)}/rediscover`, {
     method: 'POST'
   });
 }

@@ -7,7 +7,7 @@ import * as configApi from '../api/configApi';
 import { formatError, useCompassStore } from '../stores/compassStore';
 import { useSystemStore } from '../stores/systemStore';
 import type { ToolInfo } from '../types/actions';
-import type { DiagnosticsSnapshot, ImportPreviewResult } from '../types/config';
+import { isCandidateInsideRoot, type DiagnosticsSnapshot, type ImportPreviewResult } from '../types/config';
 
 const store = useCompassStore();
 const systemStore = useSystemStore();
@@ -274,7 +274,7 @@ async function browseOverride(repoId: string, currentPath: string): Promise<void
                   <button
                     type="button"
                     class="btn btn-outline-secondary"
-                    @click="browseOverride(repo.id, store.effectiveRepoPath(repo).path)"
+                    @click="browseOverride(repo.id, store.effectiveRepoPath(repo, app.rootPath).path)"
                   >
                     <FolderOpen :size="14" aria-hidden="true" />
                   </button>
@@ -286,6 +286,12 @@ async function browseOverride(repoId: string, currentPath: string): Promise<void
                   >
                     Clear
                   </button>
+                </div>
+                <div
+                  v-if="app.rootPath && store.state.localRepositoryPathOverrides[repo.id] && !isCandidateInsideRoot(app.rootPath, store.state.localRepositoryPathOverrides[repo.id])"
+                  class="text-danger small mt-1"
+                >
+                  Override path must stay inside project root '{{ app.rootPath }}'.
                 </div>
               </div>
             </div>
